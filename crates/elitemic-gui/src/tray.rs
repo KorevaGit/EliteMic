@@ -24,7 +24,8 @@ const OFF: [u8; 3] = [0xff, 0x00, 0x00];
 
 fn spawn_self(args: &[&str]) {
     let Ok(exe) = env::current_exe() else { return };
-    if let Ok(mut child) = Command::new(exe).args(args).stdin(Stdio::null()).spawn() {
+    // Reaped by a thread: a child that quits first must not stay a zombie of a long-lived parent.
+    if let Ok(mut child) = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
         thread::spawn(move || child.wait());
     }
 }
@@ -137,7 +138,5 @@ pub fn spawn() {
     if instance::running(Role::Tray) {
         return;
     }
-    if let Ok(exe) = env::current_exe() {
-        let _ = Command::new(exe).args([elitemic_host::autostart::TRAY_ARG, "--no-mic"]).stdin(Stdio::null()).stdout(Stdio::null()).spawn();
-    }
+    spawn_self(&[elitemic_host::autostart::TRAY_ARG, "--no-mic"]);
 }
