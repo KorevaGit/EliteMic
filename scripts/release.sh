@@ -91,7 +91,7 @@ if ! $dry_run; then
     step "коммит и метка"
     git add Cargo.toml Cargo.lock
     git -c user.name="${GIT_AUTHOR_NAME:-unknown}" -c user.email="${GIT_AUTHOR_EMAIL:-korolkovzzz@gmail.com}" commit -q -m "Выпуск EliteMic $version"
-    git tag -a "v$version" -m "EliteMic $version"
+    git -c user.name="${GIT_AUTHOR_NAME:-unknown}" -c user.email="${GIT_AUTHOR_EMAIL:-korolkovzzz@gmail.com}" tag -a "v$version" -m "EliteMic $version"
     echo "  коммит и метка v$version (не отправлены: git push origin main v$version)"
 else
     restore
