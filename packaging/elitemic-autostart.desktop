@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=EliteMic
+Comment=Шумоподавление микрофона в трее
+Exec=elitemic-gui --tray
+Icon=elitemic
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

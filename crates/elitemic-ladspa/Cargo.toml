@@ -1,0 +1,12 @@
+[package]
+name = "elitemic-ladspa"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+elitemic-dsp = { version = "0.1.0", path = "../elitemic-dsp" }
+elitemic-host = { version = "0.1.0", path = "../elitemic-host" }
+ladspa = "0.3.4"
+
+[lib]
+crate-type = ["cdylib"]

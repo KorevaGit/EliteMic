@@ -1,0 +1,7 @@
+target/
+dist/
+out/
+.DS_Store
+*.key
+provisioning*.json
+publish.local.json

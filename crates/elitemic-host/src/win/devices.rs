@@ -1,0 +1,174 @@
+//! Capture endpoints through MMDevice, the default-device switch, and a silent recorder that
+//! keeps the filter running while the window is open.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use windows::core::HSTRING;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+use windows::Win32::System::Com::*;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    /// MMDevice id, `{0.0.1.00000000}.{guid}`.
+    pub id: String,
+    pub name: String,
+}
+
+/// The `{guid}` part of an endpoint id: the endpoint's key under MMDevices\Audio\Capture.
+pub fn endpoint_guid(id: &str) -> &str {
+    id.rsplit_once('.').map_or(id, |(_, guid)| guid)
+}
+
+pub struct Com;
+
+impl Com {
+    pub fn init() -> Com {
+        // Already-initialised threads (any model) are fine for the calls made here.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Com
+    }
+}
+
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    Ok(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")?)
+}
+
+fn id_of(device: &IMMDevice) -> Result<String> {
+    let id = unsafe { device.GetId() }?;
+    let text = unsafe { id.to_string() }.unwrap_or_default();
+    unsafe { CoTaskMemFree(Some(id.0 as *const _)) };
+    Ok(text)
+}
+
+fn name_of(device: &IMMDevice) -> Option<String> {
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    let mut value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+    let text = unsafe { PropVariantToStringAlloc(&value) }.ok().map(|p| {
+        let s = unsafe { p.to_string() }.unwrap_or_default();
+        unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+        s
+    });
+    let _ = unsafe { PropVariantClear(&mut value) };
+    text
+}
+
+/// Active capture endpoints.
+pub fn microphones() -> Result<Vec<Endpoint>> {
+    let _com = Com::init();
+    let collection = unsafe { enumerator()?.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }?;
+    let mut out = Vec::new();
+    for i in 0..unsafe { collection.GetCount() }? {
+        let device = unsafe { collection.Item(i) }?;
+        let id = id_of(&device)?;
+        let name = name_of(&device).unwrap_or_else(|| id.clone());
+        out.push(Endpoint { id, name });
+    }
+    Ok(out)
+}
+
+/// The capture endpoint applications get by default (console role), if any.
+pub fn default_microphone() -> Option<String> {
+    let _com = Com::init();
+    let device = unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(eCapture, eConsole) }.ok()?;
+    id_of(&device).ok()
+}
+
+/// Undocumented but stable since Vista; every "set default device" tool uses it. Only
+/// `SetDefaultEndpoint` is called, the slots before it just keep the vtable layout.
+#[allow(non_snake_case)]
+mod policy {
+    use anyhow::{Context, Result};
+    use windows::core::{interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, HSTRING, PCWSTR};
+    use windows::Win32::Media::Audio::{eCommunications, eConsole, eMultimedia, ERole};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    use super::Com;
+
+    #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+    pub unsafe trait IPolicyConfig: IUnknown {
+        fn GetMixFormat(&self) -> HRESULT;
+        fn GetDeviceFormat(&self) -> HRESULT;
+        fn ResetDeviceFormat(&self) -> HRESULT;
+        fn SetDeviceFormat(&self) -> HRESULT;
+        fn GetProcessingPeriod(&self) -> HRESULT;
+        fn SetProcessingPeriod(&self) -> HRESULT;
+        fn GetShareMode(&self) -> HRESULT;
+        fn SetShareMode(&self) -> HRESULT;
+        fn GetPropertyValue(&self) -> HRESULT;
+        fn SetPropertyValue(&self) -> HRESULT;
+        fn SetDefaultEndpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
+    }
+
+    const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+    /// Makes `id` the default microphone for every role, so the trainer records it.
+    pub fn set_default_microphone(id: &str) -> Result<()> {
+        let _com = Com::init();
+        let policy: IPolicyConfig = unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }.context("PolicyConfigClient")?;
+        let id = HSTRING::from(id);
+        for role in [eConsole, eMultimedia, eCommunications] {
+            unsafe { policy.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role) }.ok().context("SetDefaultEndpoint")?;
+        }
+        Ok(())
+    }
+}
+pub use policy::set_default_microphone;
+
+/// Records from a microphone and throws the audio away. Windows only runs capture effects
+/// while somebody records, and the window's meter needs them running.
+pub struct Recorder {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Recorder {
+    pub fn start(id: &str) -> Recorder {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, id) = (stop.clone(), id.to_string());
+        let thread = thread::spawn(move || {
+            let _ = record(&id, &flag);
+        });
+        Recorder { stop, thread: Some(thread) }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn record(id: &str, stop: &AtomicBool) -> Result<()> {
+    let _com = Com::init();
+    let device = unsafe { enumerator()?.GetDevice(&HSTRING::from(id)) }?;
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }?;
+    let format = unsafe { client.GetMixFormat() }?;
+    let result = unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, format, None) };
+    unsafe { CoTaskMemFree(Some(format as *const _)) };
+    result?;
+    let capture: IAudioCaptureClient = unsafe { client.GetService() }?;
+    unsafe { client.Start() }?;
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(50));
+        while unsafe { capture.GetNextPacketSize() }? > 0 {
+            let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+            unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }?;
+            unsafe { capture.ReleaseBuffer(frames) }?;
+        }
+    }
+    let _ = unsafe { client.Stop() };
+    Ok(())
+}

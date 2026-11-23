@@ -1,0 +1,322 @@
+//! Windows: the filter is an audio processing object (APO) registered on the headset
+//! microphone itself, the way Equalizer APO works. No virtual device and no driver: every
+//! application that records the microphone, the trainer included, gets the filtered sound.
+
+mod devices;
+mod reg;
+mod system;
+
+use std::env;
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{anyhow, bail, Context, Result};
+
+pub use devices::{default_microphone, endpoint_guid, set_default_microphone, Recorder};
+pub use system::{is_elevated, restart_audio};
+
+use crate::apo_plan::{self, Mode, Op, APO_CLSID, TOUCHED};
+use crate::link::Link;
+use reg::{Access, Key, Value};
+
+pub const SOURCE: &str = "EliteMic";
+pub const APO_DLL: &str = "elitemic_apo.dll";
+
+const CAPTURE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+const BACKUP: &str = r"SOFTWARE\EliteMic\Backup";
+const ABSENT: &str = "EliteMic.Absent";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicState {
+    On,
+    Off,
+    Inconsistent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Microphone {
+    /// MMDevice endpoint id.
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Install {
+    pub guid: String,
+    pub slot: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    pub state: MicState,
+    pub microphones: Vec<Microphone>,
+    /// The microphone the filter sits on, when it is on.
+    pub master: Option<String>,
+    pub default_source: Option<String>,
+    /// DLL registered for the APO class, and whether it exists.
+    pub dll: Option<PathBuf>,
+    pub installs: Vec<Install>,
+}
+
+impl Status {
+    /// Whether the trainer, recording the default microphone, records through the filter.
+    pub fn is_default(&self) -> bool {
+        self.master.is_some() && self.master == self.default_source
+    }
+}
+
+fn fx_path(guid: &str) -> String {
+    format!(r"{CAPTURE}\{guid}\FxProperties")
+}
+
+fn clsid_path() -> String {
+    format!(r"SOFTWARE\Classes\CLSID\{APO_CLSID}")
+}
+
+fn registered_dll() -> Option<PathBuf> {
+    Key::open(&format!(r"{}\InprocServer32", clsid_path()), Access::Read).ok().flatten()?.get_string("").map(PathBuf::from)
+}
+
+fn installs() -> Vec<Install> {
+    let Ok(Some(capture)) = Key::open(CAPTURE, Access::Read) else { return Vec::new() };
+    capture
+        .subkeys()
+        .into_iter()
+        .filter_map(|guid| {
+            let fx = Key::open(&fx_path(&guid), Access::Read).ok().flatten()?;
+            let slot = apo_plan::installed_slot(|name| fx.get_string(name))?;
+            Some(Install { guid, slot })
+        })
+        .collect()
+}
+
+pub fn status() -> Result<Status> {
+    let microphones: Vec<Microphone> =
+        devices::microphones()?.into_iter().map(|e| Microphone { name: e.id, description: e.name }).collect();
+    let installs = installs();
+    let dll = registered_dll();
+    let master = installs.first().and_then(|i| microphones.iter().find(|m| endpoint_guid(&m.name).eq_ignore_ascii_case(&i.guid))).map(|m| m.name.clone());
+    let state = match (installs.len(), &master, dll.as_ref().is_some_and(|d| d.is_file())) {
+        (0, _, _) => MicState::Off,
+        (1, Some(_), true) => MicState::On,
+        _ => MicState::Inconsistent,
+    };
+    Ok(Status { state, microphones, master, default_source: default_microphone(), dll, installs })
+}
+
+pub fn find_dll(explicit: Option<&Path>) -> Result<PathBuf> {
+    let candidate = match explicit {
+        Some(path) => path.to_path_buf(),
+        None => env::current_exe()?.parent().ok_or_else(|| anyhow!("no exe directory"))?.join(APO_DLL),
+    };
+    candidate.canonicalize().map(|p| PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).with_context(|| format!("{} not found", candidate.display()))
+}
+
+/// COM class and APO registration, as the WDK's SYSVAD sample INF writes it.
+fn register(dll: &Path) -> Result<()> {
+    let class = Key::create(&clsid_path(), false)?;
+    class.set("", &Value::string("EliteMic APO"))?;
+    let server = Key::create(&format!(r"{}\InprocServer32", clsid_path()), false)?;
+    server.set("", &Value::string(&dll.to_string_lossy()))?;
+    server.set("ThreadingModel", &Value::string("Both"))?;
+    let apo = Key::create(&format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{APO_CLSID}"), false)?;
+    apo.set("FriendlyName", &Value::string("EliteMic"))?;
+    apo.set("Copyright", &Value::string("EliteMic contributors"))?;
+    for (name, value) in [
+        ("MajorVersion", 1),
+        ("MinorVersion", 0),
+        ("Flags", 0x0000_000e),
+        ("MinInputConnections", 1),
+        ("MaxInputConnections", 1),
+        ("MinOutputConnections", 1),
+        ("MaxOutputConnections", 1),
+        ("MaxInstances", u32::MAX),
+        ("NumAPOInterfaces", 1),
+    ] {
+        apo.set(name, &Value::dword(value))?;
+    }
+    apo.set("APOInterface0", &Value::string("{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"))?;
+    Ok(())
+}
+
+pub fn unregister() -> Result<()> {
+    reg::delete_tree(&clsid_path())?;
+    reg::delete_tree(&format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{APO_CLSID}"))?;
+    Ok(())
+}
+
+/// The shared folder for the link file and the APO log: audiodg.exe runs as LOCAL SERVICE
+/// with a write-restricted token, the window as the user.
+fn prepare_data_dir() -> Result<()> {
+    let dir = crate::data_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut icacls = Command::new("icacls");
+    icacls.arg(&dir);
+    for sid in ["*S-1-5-19", "*S-1-5-32-545", "*S-1-5-33"] {
+        icacls.args(["/grant", &format!("{sid}:(OI)(CI)M")]);
+    }
+    let out = icacls.creation_flags(CREATE_NO_WINDOW).output().context("icacls")?;
+    if !out.status.success() {
+        bail!("icacls failed: {}", String::from_utf8_lossy(&out.stdout));
+    }
+    Link::open().context("create the link file")?;
+    Ok(())
+}
+
+fn multi_strings(names: &[&str]) -> Value {
+    let mut data: Vec<u8> = names.iter().flat_map(|n| n.encode_utf16().chain([0])).flat_map(u16::to_le_bytes).collect();
+    data.extend([0, 0]);
+    Value { kind: 7, data }
+}
+
+fn parse_multi(value: &Value) -> Vec<String> {
+    let wide: Vec<u16> = value.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    wide.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+fn install(guid: &str, mode: Mode) -> Result<()> {
+    let backup_path = format!(r"{BACKUP}\{guid}");
+    let fx = Key::create(&fx_path(guid), true).with_context(|| format!("open {}", fx_path(guid)))?;
+    if Key::open(&backup_path, Access::Read)?.is_none() {
+        let backup = Key::create(&backup_path, false)?;
+        let mut absent = Vec::new();
+        for name in TOUCHED {
+            match fx.get(name)? {
+                Some(value) => backup.set(name, &value)?,
+                None => absent.push(name),
+            }
+        }
+        backup.set(ABSENT, &multi_strings(&absent))?;
+    }
+    for op in apo_plan::install_ops(mode, |name| fx.get(name).ok().flatten().is_some()) {
+        match op {
+            Op::SetString(name, value) => fx.set(name, &Value::string(&value))?,
+            Op::SetMultiString(name, value) => fx.set(name, &Value::multi_string(&value))?,
+            Op::Delete(name) => fx.delete(name)?,
+        }
+    }
+    Ok(())
+}
+
+/// Puts the endpoint's original effects back. Returns whether anything was ours.
+fn restore(guid: &str) -> Result<bool> {
+    let backup_path = format!(r"{BACKUP}\{guid}");
+    let backup = Key::open(&backup_path, Access::Read)?;
+    let fx_exists = Key::open(&fx_path(guid), Access::Read)?.is_some();
+    if backup.is_none() && !fx_exists {
+        return Ok(false);
+    }
+    let fx = Key::create(&fx_path(guid), true)?;
+    let ours = apo_plan::installed_slot(|name| fx.get_string(name)).is_some();
+    match &backup {
+        Some(backup) => {
+            let absent = backup.get(ABSENT)?.map(|v| parse_multi(&v)).unwrap_or_default();
+            for name in TOUCHED {
+                match backup.get(name)? {
+                    Some(value) => fx.set(name, &value)?,
+                    None if absent.iter().any(|a| a == name) => fx.delete(name)?,
+                    None => {}
+                }
+            }
+        }
+        None => {
+            for slot in apo_plan::SLOTS {
+                if fx.get_string(slot).is_some_and(|v| apo_plan::is_ours(&v)) {
+                    fx.delete(slot)?;
+                }
+            }
+        }
+    }
+    drop(backup);
+    reg::delete_tree(&backup_path)?;
+    Ok(ours)
+}
+
+fn endpoints_with_traces() -> Vec<String> {
+    let mut guids: Vec<String> = installs().into_iter().map(|i| i.guid).collect();
+    if let Ok(Some(backups)) = Key::open(BACKUP, Access::Read) {
+        guids.extend(backups.subkeys());
+    }
+    guids.sort_by_key(|g| g.to_ascii_lowercase());
+    guids.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    guids
+}
+
+fn require_admin() -> Result<()> {
+    if !is_elevated() {
+        bail!("administrator rights are required (run elevated)");
+    }
+    system::enable_backup_privileges()
+}
+
+pub struct OnOptions<'a> {
+    /// Endpoint id or `{guid}`; defaults to the default microphone.
+    pub source: Option<&'a str>,
+    pub dll: Option<&'a Path>,
+    pub mode: Mode,
+    /// Restart the audio services so the change takes effect now.
+    pub restart: bool,
+}
+
+/// Puts the filter on one microphone (taking it off any other) and returns its endpoint id.
+pub fn on(options: &OnOptions) -> Result<String> {
+    require_admin()?;
+    let dll = find_dll(options.dll)?;
+    let microphones = devices::microphones()?;
+    let wanted = |m: &&devices::Endpoint| options.source.is_some_and(|s| m.id.eq_ignore_ascii_case(s) || endpoint_guid(&m.id).eq_ignore_ascii_case(s));
+    let target = microphones
+        .iter()
+        .find(wanted)
+        .or_else(|| default_microphone().and_then(|d| microphones.iter().find(|m| m.id == d)))
+        .or(microphones.first())
+        .ok_or_else(|| anyhow!("no microphone found"))?
+        .clone();
+    register(&dll)?;
+    prepare_data_dir()?;
+    for guid in endpoints_with_traces() {
+        restore(&guid)?;
+    }
+    install(endpoint_guid(&target.id), options.mode)?;
+    if options.restart {
+        restart_audio().context("restart the audio services")?;
+    }
+    Ok(target.id)
+}
+
+/// Takes the filter off every microphone; returns how many endpoints were restored.
+pub fn off(restart: bool) -> Result<usize> {
+    require_admin()?;
+    let mut count = 0;
+    for guid in endpoints_with_traces() {
+        count += restore(&guid)? as usize;
+    }
+    if restart && count > 0 {
+        restart_audio().context("restart the audio services")?;
+    }
+    Ok(count)
+}
+
+/// Runs `elitemic.exe` with `args` as administrator (UAC prompt unless already elevated) and
+/// waits. The child writes its error, if any, to a report file because an elevated process
+/// cannot share our console.
+pub fn run_elevated(args: &[&str]) -> Result<()> {
+    let exe = env::current_exe()?.parent().ok_or_else(|| anyhow!("no exe directory"))?.join("elitemic.exe");
+    let report = env::temp_dir().join(format!("elitemic-report-{}.txt", std::process::id()));
+    let _ = fs::remove_file(&report);
+    let mut all: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    all.extend(["--report".into(), report.to_string_lossy().into_owned()]);
+    let code = if is_elevated() {
+        Command::new(&exe).args(&all).creation_flags(CREATE_NO_WINDOW).status().with_context(|| format!("run {}", exe.display()))?.code().unwrap_or(1) as u32
+    } else {
+        system::shell_runas(&exe, &all)?
+    };
+    let detail = fs::read_to_string(&report).unwrap_or_default();
+    let _ = fs::remove_file(&report);
+    if code != 0 {
+        bail!("{}", if detail.trim().is_empty() { format!("elitemic.exe exited with code {code}") } else { detail.trim().to_string() });
+    }
+    Ok(())
+}

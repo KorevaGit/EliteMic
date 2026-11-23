@@ -1,0 +1,532 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, vec2, Align, Color32, Frame, Layout, Margin, RichText, Sense, Ui, ViewportCommand};
+use elitemic_dsp::Params;
+use elitemic_host::link::{Sample, Snapshot};
+use elitemic_host::settings::{Settings, ThemeChoice};
+use elitemic_host::mic::{MicState, Status};
+
+use crate::backend::{Backend, Reply, Request};
+use crate::meter::{self, Strip, KEEP_FRAMES};
+use crate::theme::{bold, body, Palette, Theme, DARK, LIGHT};
+use crate::widgets::{button, caption, card, choice, icon_button, slider, switch, Glyph};
+use crate::{brand, fonts};
+
+pub struct Options {
+    pub demo: Option<PathBuf>,
+    pub screenshot: Option<PathBuf>,
+    pub after: f32,
+    pub tuning: bool,
+    pub palette: Option<Palette>,
+}
+
+/// What differs between the platforms: on Linux the window creates the virtual microphone
+/// itself; on Windows installing the filter needs a UAC prompt, so it waits for a click.
+#[cfg(unix)]
+mod text {
+    pub const AUTO_START: bool = true;
+    pub const NO_AUDIO: &str = "Нет звукового сервера";
+    pub const START_FAILED: &str = "Микрофон EliteMic не создан";
+    pub const NOT_DEFAULT: &str = "Тренажёр пишет не через EliteMic";
+    pub const MAKE_DEFAULT: &str = "Сделать EliteMic микрофоном по умолчанию";
+}
+
+#[cfg(windows)]
+mod text {
+    pub const AUTO_START: bool = false;
+    pub const NO_AUDIO: &str = "Нет доступа к звуку";
+    pub const START_FAILED: &str = "EliteMic не подключён";
+    pub const NOT_DEFAULT: &str = "Тренажёр пишет с другого микрофона";
+    pub const MAKE_DEFAULT: &str = "Сделать эту гарнитуру микрофоном по умолчанию";
+}
+
+pub const WIDTH: f32 = 360.0;
+const MARGIN: f32 = 14.0;
+const REFRESH: Duration = Duration::from_secs(3);
+const IDLE_AFTER: Duration = Duration::from_millis(1500);
+
+pub struct App {
+    options: Options,
+    theme: Option<Rc<Theme>>,
+    backend: Backend,
+    status: Option<Result<Status, String>>,
+    start_error: Option<String>,
+    settings: Settings,
+    history: VecDeque<Sample>,
+    next_frame: u64,
+    last_audio: Option<Instant>,
+    snapshot: Option<Snapshot>,
+    tuning: bool,
+    started_mic: bool,
+    synced: bool,
+    busy: bool,
+    last_refresh: Instant,
+    opened: Instant,
+    shot_taken: Arc<AtomicBool>,
+    shot_requested: bool,
+    /// `None` where login start is not offered (Windows, until it has a tray).
+    autostart: Option<bool>,
+}
+
+/// Windows' "app mode" (Settings → Personalization → Colors), so the window matches.
+#[cfg(windows)]
+fn desktop_palette() -> Palette {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
+        .creation_flags(0x0800_0000)
+        .output();
+    let light = out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().last() == Some("0x1"));
+    if light {
+        LIGHT
+    } else {
+        DARK
+    }
+}
+
+/// Mint's own light or dark setting, so the window matches the desktop.
+#[cfg(unix)]
+fn desktop_palette() -> Palette {
+    let query = |schema: &str, key: &str| {
+        std::process::Command::new("gsettings").args(["get", schema, key]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+    };
+    let dark = query("org.cinnamon.desktop.interface", "gtk-theme")
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| query("org.gnome.desktop.interface", "color-scheme"))
+        .or_else(|| query("org.gnome.desktop.interface", "gtk-theme"))
+        .map_or(true, |t| t.contains("dark"));
+    if dark {
+        DARK
+    } else {
+        LIGHT
+    }
+}
+
+fn palette(options: &Options, choice: ThemeChoice) -> Palette {
+    options.palette.unwrap_or_else(|| match choice {
+        ThemeChoice::Light => LIGHT,
+        ThemeChoice::Dark => DARK,
+        ThemeChoice::Auto if options.demo.is_some() => DARK,
+        ThemeChoice::Auto => desktop_palette(),
+    })
+}
+
+fn make_theme(ctx: &egui::Context, palette: Palette) -> Theme {
+    ctx.set_theme(if palette.dark { egui::Theme::Dark } else { egui::Theme::Light });
+    Theme::new(ctx, palette)
+}
+
+fn db(v: f32) -> String {
+    let rounded = v.round() as i32;
+    if rounded < 0 {
+        format!("−{}", -rounded)
+    } else {
+        rounded.to_string()
+    }
+}
+
+fn decimal(v: f32, digits: usize) -> String {
+    format!("{v:.digits$}").replace('.', ",")
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
+        fonts::install(&cc.egui_ctx);
+        let settings = if options.demo.is_some() { Settings::default() } else { Settings::load() };
+        let theme = Rc::new(make_theme(&cc.egui_ctx, palette(&options, settings.theme)));
+        #[cfg(target_os = "linux")]
+        if options.demo.is_none() && options.screenshot.is_none() {
+            let ctx = cc.egui_ctx.clone();
+            crate::instance::claim(crate::instance::Role::Window, move |message| {
+                match message {
+                    "show" => {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    "quit" => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    _ => {}
+                }
+                ctx.request_repaint();
+            });
+            crate::tray::spawn();
+        }
+        let mut backend = match &options.demo {
+            Some(wav) => Backend::demo(&cc.egui_ctx, wav).unwrap_or_else(|e| panic!("demo: {e:#}")),
+            None => Backend::live(&cc.egui_ctx),
+        };
+        backend.send(Request::Refresh);
+        let autostart = cfg!(target_os = "linux").then(|| options.demo.is_none() && elitemic_host::autostart::is_enabled());
+        Self {
+            autostart,
+            tuning: options.tuning,
+            options,
+            theme: Some(theme),
+            backend,
+            status: None,
+            start_error: None,
+            settings,
+            history: VecDeque::with_capacity(KEEP_FRAMES),
+            next_frame: 0,
+            last_audio: None,
+            snapshot: None,
+            started_mic: false,
+            synced: false,
+            busy: true,
+            last_refresh: Instant::now(),
+            opened: Instant::now(),
+            shot_taken: Arc::new(AtomicBool::new(false)),
+            shot_requested: false,
+        }
+    }
+
+    fn start_mic(&mut self) {
+        self.busy = true;
+        self.started_mic = true;
+        self.backend.send(Request::Start { source: self.settings.source.clone(), params: self.settings.params, make_default: true });
+    }
+
+    fn save(&self) {
+        if self.options.demo.is_none() {
+            let _ = self.settings.save();
+        }
+    }
+
+    fn poll(&mut self) {
+        for reply in self.backend.replies() {
+            match reply {
+                Reply::Failed(error) => self.start_error = Some(error),
+                Reply::Status(status) => {
+                    self.busy = false;
+                    if let Ok(s) = &status {
+                        if s.state == MicState::On {
+                            self.start_error = None;
+                        } else if !self.started_mic && text::AUTO_START {
+                            self.status = Some(status);
+                            self.start_mic();
+                            continue;
+                        }
+                    }
+                    self.status = Some(status);
+                }
+            }
+        }
+        let on = matches!(&self.status, Some(Ok(s)) if s.state == MicState::On);
+        let target = match &self.status {
+            Some(Ok(s)) if on => Some(s.master.clone().unwrap_or_default()),
+            _ => None,
+        };
+        self.backend.ensure_link();
+        if self.last_refresh.elapsed() >= REFRESH && !self.busy {
+            self.last_refresh = Instant::now();
+            self.backend.keep_alive(target.as_deref());
+            self.backend.send(Request::Refresh);
+        }
+        if on && !self.synced {
+            self.backend.keep_alive(target.as_deref());
+            if let Some(link) = &self.backend.link {
+                link.send_params(&self.settings.params);
+                link.set_bypass(self.settings.bypass);
+                self.synced = true;
+            }
+        }
+        // The tray flips the same switch; it saves the setting itself.
+        if let Some(link) = self.backend.link.as_ref().filter(|_| self.synced) {
+            self.settings.bypass = link.bypass();
+        }
+        if let Some(link) = &self.backend.link {
+            let mut fresh = Vec::new();
+            let next = link.history_since(self.next_frame, &mut fresh);
+            if next != self.next_frame {
+                self.last_audio = Some(Instant::now());
+                self.snapshot = Some(link.snapshot());
+            }
+            self.next_frame = next;
+            self.history.extend(fresh);
+            while self.history.len() > KEEP_FRAMES {
+                self.history.pop_front();
+            }
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.last_audio.is_some_and(|t| t.elapsed() < IDLE_AFTER)
+    }
+
+    fn header(&mut self, ui: &mut Ui, t: &Theme) {
+        let p = t.p;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            brand::paint(ui.painter(), rect, p.champagne);
+            ui.label(RichText::new("EliteMic").font(bold(15.0)).color(p.ink));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut on = !self.settings.bypass;
+                let enabled = matches!(&self.status, Some(Ok(s)) if s.state == MicState::On);
+                let response = ui.add_enabled_ui(enabled, |ui| switch(ui, t, &mut on, "Убирать голоса вокруг")).inner;
+                if response.on_hover_text("Убирать голоса вокруг").changed() {
+                    self.settings.bypass = !on;
+                    if let Some(link) = &self.backend.link {
+                        link.set_bypass(self.settings.bypass);
+                    }
+                    self.save();
+                }
+            });
+        });
+    }
+
+    fn state_word(&self, p: &Palette) -> (Color32, &'static str) {
+        let speaker = self.snapshot.and_then(|s| s.speaker_db);
+        match &self.status {
+            None => (p.faint, "Подключение"),
+            Some(Err(_)) => (p.failure, "Нет звукового сервера"),
+            Some(Ok(_)) if self.start_error.is_some() => (p.failure, "Ошибка"),
+            Some(Ok(s)) if s.state != MicState::On && (text::AUTO_START || self.busy) => (p.status_wait, "Запуск"),
+            Some(Ok(s)) if s.state != MicState::On => (p.faint, "Не подключён"),
+            Some(Ok(_)) if self.settings.bypass => (p.faint, "Выключено"),
+            Some(Ok(_)) if !self.live() => (p.status_wait, "Нет сигнала"),
+            Some(Ok(_)) if speaker.is_none() => (p.status_wait, "Запоминаю голос"),
+            Some(Ok(_)) => (p.status_ok, "Работает"),
+        }
+    }
+
+    fn main_card(&mut self, ui: &mut Ui, t: &Theme, status: Option<&Status>) {
+        let p = t.p;
+        card(ui, t, |ui| {
+            let snapshot = self.snapshot.filter(|_| self.live());
+            meter::strip(
+                ui,
+                t,
+                &Strip {
+                    history: &self.history,
+                    speaker_db: snapshot.and_then(|s| s.speaker_db),
+                    threshold_db: snapshot.map_or(-45.0, |s| s.threshold_db),
+                    bypass: self.settings.bypass,
+                    live: self.live(),
+                    state: self.state_word(&p),
+                },
+            )
+            .on_hover_text("Зелёное попадает в запись, серое приглушено.\n«вы» — уровень вашего голоса, всё ниже «порога» считается чужим.");
+            ui.add_space(8.0);
+            let Some(status) = status else { return };
+            ui.horizontal(|ui| {
+                let current = status.master.clone().or_else(|| self.settings.source.clone());
+                let name_of = |name: &str| status.microphones.iter().find(|m| m.name == name).map_or(name.to_string(), |m| m.description.clone());
+                let mut chosen = None;
+                let combo_width = ui.available_width() - 2.0 * (30.0 + ui.spacing().item_spacing.x);
+                egui::ComboBox::from_id_salt("microphone")
+                    .width(combo_width)
+                    .selected_text(current.as_deref().map(name_of).unwrap_or_else(|| "Микрофон не выбран".into()))
+                    .show_ui(ui, |ui| {
+                        for mic in &status.microphones {
+                            if ui.selectable_label(current.as_deref() == Some(mic.name.as_str()), &mic.description).clicked() {
+                                chosen = Some(mic.name.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Гарнитура, с которой EliteMic берёт звук");
+                if let Some(name) = chosen.filter(|n| current.as_deref() != Some(n.as_str())) {
+                    self.settings.source = Some(name);
+                    self.save();
+                    self.start_mic();
+                }
+                if icon_button(ui, t, Glyph::Reset, false, "Запомнить голос заново")
+                    .on_hover_text("Запомнить голос заново — если гарнитуру надел другой человек")
+                    .clicked()
+                {
+                    if let Some(link) = &self.backend.link {
+                        link.request_reset();
+                    }
+                }
+                if icon_button(ui, t, Glyph::Tune, self.tuning, "Настройки").on_hover_text("Настройки").clicked() {
+                    self.tuning = !self.tuning;
+                }
+            });
+            if !status.is_default() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(8.0, 20.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.0, p.warning);
+                    ui.label(RichText::new(text::NOT_DEFAULT).font(body(12.0)).color(p.warning));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, t, "Исправить").on_hover_text(text::MAKE_DEFAULT).clicked() {
+                            self.busy = true;
+                            self.backend.send(Request::MakeDefault);
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn tuning(&mut self, ui: &mut Ui, t: &Theme) {
+        let p = t.p;
+        ui.add_space(8.0);
+        card(ui, t, |ui| {
+            let mut params = self.settings.params;
+            let mut changed = false;
+            let mut commit = false;
+            let mut vad = params.vad_threshold * 100.0;
+            type Field<'a> = (&'a str, &'a mut f32, std::ops::RangeInclusive<f32>, f32, fn(f32) -> String, &'a str);
+            let fields: [Field; 6] = [
+                ("Запас", &mut params.margin_db, 0.0..=30.0, 1.0, |v| format!("{} дБ", db(v)),
+                    "Насколько тише вашего голоса может быть звук и всё равно пройти.\nМеньше — строже к соседям, но тихие слоги могут пропадать."),
+                ("Глубина", &mut params.attenuation_db, 10.0..=80.0, 1.0, |v| format!("{} дБ", db(v)), "Насколько приглушать то, что не прошло."),
+                ("Удержание", &mut params.hold_ms, 0.0..=600.0, 10.0, |v| format!("{} мс", v.round()),
+                    "Сколько держать запись открытой после ваших слов, чтобы не обрезать окончания."),
+                ("Тишина", &mut params.floor_db, -70.0..=-20.0, 1.0, |v| format!("{} дБ", db(v)), "Звук тише этого уровня не считается речью."),
+                ("Речь", &mut vad, 10.0..=90.0, 5.0, |v| format!("{} %", v.round()), "Насколько звук должен быть похож на речь, чтобы пройти."),
+                ("Привыкание", &mut params.recovery_db_per_s, 0.0..=0.8, 0.05, |v| format!("{} дБ/с", decimal(v, 2)),
+                    "Как быстро EliteMic подстраивается, если вы стали говорить тише.\nБыстрее — сосед может пройти раньше."),
+            ];
+            for (label, value, range, step, shown, hint) in fields {
+                ui.horizontal(|ui| {
+                    let (rect, response) = ui.allocate_exact_size(vec2(84.0, 24.0), Sense::hover());
+                    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, body(12.5), p.ink);
+                    response.on_hover_text(hint);
+                    let width = ui.available_width() - 64.0 - ui.spacing().item_spacing.x;
+                    let response = slider(ui, t, width, value, range, step, label).on_hover_text(hint);
+                    changed |= response.changed();
+                    commit |= response.drag_stopped() || (response.changed() && !response.dragged());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(shown(*value)).font(body(12.0)).color(p.sub));
+                    });
+                });
+            }
+            params.vad_threshold = vad / 100.0;
+            if changed {
+                self.settings.params = params;
+                if let Some(link) = &self.backend.link {
+                    link.send_params(&params);
+                }
+            }
+            if commit {
+                self.save();
+            }
+            ui.add_space(4.0);
+            ui.add_enabled_ui(self.settings.params != Params::default(), |ui| {
+                if button(ui, t, "Как было").on_hover_text("Вернуть настройки по умолчанию").clicked() {
+                    self.settings.params = Params::default();
+                    if let Some(link) = &self.backend.link {
+                        link.send_params(&self.settings.params);
+                    }
+                    self.save();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, t, |ui| self.preferences(ui, t));
+    }
+
+    fn preferences(&mut self, ui: &mut Ui, t: &Theme) {
+        let p = t.p;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(84.0, 26.0), Sense::hover());
+            ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, "Тема", body(12.5), p.ink);
+            let gap = ui.spacing().item_spacing.x;
+            let width = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
+            let options = [("Авто", "Как в системе"), ("Светлая", "Светлая тема"), ("Тёмная", "Тёмная тема")];
+            for (option, (label, hint)) in ThemeChoice::ALL.into_iter().zip(options) {
+                if choice(ui, t, label, width, self.settings.theme == option).on_hover_text(hint).clicked() && self.settings.theme != option {
+                    self.settings.theme = option;
+                    self.save();
+                    self.theme = Some(Rc::new(make_theme(ui.ctx(), palette(&self.options, option))));
+                }
+            }
+        });
+        if let Some(mut on) = self.autostart {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Запускать при входе в систему").font(body(12.5)).color(p.ink));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let hint = "При входе EliteMic сам создаёт микрофон и ждёт в трее";
+                    if switch(ui, t, &mut on, "Запускать при входе в систему").on_hover_text(hint).changed() {
+                        if self.options.demo.is_some() {
+                            self.autostart = Some(on);
+                        } else if elitemic_host::autostart::set_enabled(on).is_ok() {
+                            self.autostart = Some(elitemic_host::autostart::is_enabled());
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    fn problem(&mut self, ui: &mut Ui, t: &Theme, title: &str, detail: &str, action: &str, retry: Request) {
+        let p = t.p;
+        ui.add_space(8.0);
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).font(bold(13.0)).color(p.failure));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, t, action).clicked() {
+                        self.busy = true;
+                        self.start_error = None;
+                        self.backend.send(retry);
+                    }
+                });
+            });
+            caption(ui, p.faint, detail);
+        });
+    }
+
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.options.screenshot.clone() else { return };
+        if self.shot_taken.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if !self.shot_requested && self.opened.elapsed().as_secs_f32() >= self.options.after {
+            self.shot_requested = true;
+            let done = self.shot_taken.clone();
+            ctx.request_screenshot(move |image| {
+                let mut ppm = format!("P6\n{} {}\n255\n", image.size[0], image.size[1]).into_bytes();
+                ppm.extend(image.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]));
+                let _ = fs::write(&path, ppm);
+                done.store(true, Ordering::Release);
+            });
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll();
+        let t = self.theme.clone().expect("theme");
+        let p = t.p;
+        egui::CentralPanel::default().frame(Frame::new().fill(p.window).inner_margin(Margin::same(MARGIN as i8))).show(ui, |ui| {
+            self.header(ui, &t);
+            ui.add_space(8.0);
+            match self.status.clone() {
+                Some(Err(error)) => {
+                    self.main_card(ui, &t, None);
+                    self.problem(ui, &t, text::NO_AUDIO, &error, "Повторить", Request::Refresh);
+                }
+                status => {
+                    let status = status.and_then(Result::ok);
+                    self.main_card(ui, &t, status.as_ref());
+                    let retry = Request::Start { source: self.settings.source.clone(), params: self.settings.params, make_default: true };
+                    if let Some(error) = self.start_error.clone() {
+                        self.problem(ui, &t, text::START_FAILED, &error, "Повторить", retry);
+                    } else if !text::AUTO_START && !self.busy && status.as_ref().is_some_and(|s| s.state != MicState::On) {
+                        self.problem(ui, &t, text::START_FAILED, "Нужны права администратора", "Подключить", retry);
+                    }
+                    if self.tuning && status.is_some() {
+                        self.tuning(ui, &t);
+                    }
+                }
+            }
+            // The panel's own min_rect spans the window, so measure where the content ended.
+            let wanted = (ui.cursor().top() - ui.spacing().item_spacing.y + MARGIN).round();
+            if ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| (r.height() - wanted).abs() > 1.0) {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, wanted)));
+            }
+        });
+        self.screenshot(&ctx);
+        ctx.request_repaint_after(Duration::from_millis(40));
+    }
+}

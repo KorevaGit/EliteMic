@@ -1,0 +1,7 @@
+[package]
+name = "elitemic-dsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nnnoiseless = { version = "0.5.2", default-features = false }

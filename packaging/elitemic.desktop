@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=EliteMic
+GenericName=Шумоподавление микрофона
+Comment=Оставляет в записи только голос в гарнитуре
+Exec=elitemic-gui
+Icon=elitemic
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=microphone;noise;voice;микрофон;шум;голос;
+StartupWMClass=elitemic
