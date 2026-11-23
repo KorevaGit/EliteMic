@@ -30,8 +30,10 @@ FILES = [
     ("usr/share/doc/elitemic/copyright", PKG / "debian/copyright", 0o644),
     ("usr/share/applications/elitemic.desktop", PKG / "elitemic.desktop", 0o644),
     ("etc/xdg/autostart/elitemic-autostart.desktop", PKG / "elitemic-autostart.desktop", 0o644),
-    ("usr/share/icons/hicolor/scalable/apps/elitemic.svg", PKG / "icons/elitemic.svg", 0o644),
-    *[(f"usr/share/icons/hicolor/{s}x{s}/apps/elitemic.png", PKG / f"icons/elitemic-{s}.png", 0o644) for s in (48, 64, 128, 256)],
+    # PNG at every size the menus ask for, like EliteSIP and EliteRec; no SVG: the Cinnamon menu
+    # showed no icon for the scalable-only small sizes.
+    *[(f"usr/share/icons/hicolor/{s}x{s}/apps/elitemic.png", PKG / f"icons/elitemic-{s}.png", 0o644) for s in (16, 22, 24, 32, 48, 64, 128, 256, 512)],
+    ("usr/share/pixmaps/elitemic.png", PKG / "icons/elitemic-128.png", 0o644),
 ]
 
 CONTROL = """Package: elitemic
