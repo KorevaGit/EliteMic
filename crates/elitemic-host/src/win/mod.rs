@@ -173,7 +173,7 @@ fn multi_strings(names: &[&str]) -> Value {
 }
 
 fn parse_multi(value: &Value) -> Vec<String> {
-    let wide: Vec<u16> = value.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let wide: Vec<u16> = value.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     wide.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
 

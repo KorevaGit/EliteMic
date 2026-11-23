@@ -35,7 +35,7 @@ pub fn spawn(wav: &Path, link: PathBuf) -> Result<()> {
         let start = Instant::now();
         let mut frames = 0u32;
         loop {
-            for chunk in samples.chunks_exact(FRAME) {
+            for chunk in samples.as_chunks::<FRAME>().0 {
                 let commands = feed.poll();
                 if let Some(params) = commands.params {
                     processor.set_params(params);

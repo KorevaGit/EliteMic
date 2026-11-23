@@ -33,11 +33,29 @@ Product context: `PRODUCT.md`. UI language: Russian only.
   (`theme.rs`: palette from the Windows client's `Palette.*.xaml`), brand mark in `brand.rs`.
   Window auto-fits its height; width 360. Settings card under "Настройки": theme (Авто/Светлая/Тёмная,
   `theme` in settings) and the login switch.
-  - `tray.rs` (Linux) - `elitemic-gui --tray`: StatusNotifierItem via `ksni` (pure D-Bus, no GTK, ~7 MB),
-    creates the virtual mic at login, menu: open window / filter switch / quit. The window starts it
-    with `--tray --no-mic` if it is not running, so closing the window leaves EliteMic in the tray.
-  - `instance.rs` (Linux) - one window and one tray per user via abstract unix sockets
-    `elitemic-{window,tray}-<uid>`; messages `show`, `quit`.
+  - `tray.rs` (Linux) - `elitemic-gui --tray`: creates the virtual mic at login, icon = the mark
+    without a tile, green (#00FF00) working / red (#FF0000) off, like the EliteSIP tray. The window
+    starts it with `--tray --no-mic`, so closing the window leaves EliteMic in the tray.
+  - `sni.rs` - icon transport ported from Linux EliteSIP (`Shell/StatusNotifierIcon*.cs`): XApp
+    `org.x.StatusIcon` on Cinnamon (icon = PNG file), StatusNotifierItem elsewhere, via `zbus` 5
+    (blocking API; zbus 6 has none, `cargo audit` flags zbus 5 parts as unmaintained, no vulnerability).
+    No DBusMenu: right click -> `elitemic-gui --menu X Y` (`menu.rs`), a borderless egui popup in the
+    window's theme, closes on focus loss / Escape / second right click.
+  - `instance.rs` (Linux) - one window, tray and menu per user via abstract unix sockets
+    `elitemic-{window,tray,menu}-<uid>`; messages `show`, `quit`, `close`; only the same uid or root
+    (SO_PEERCRED) is listened to.
+  - Window caption is drawn by the app (`app.rs::caption`, like EliteSIP `Theme/DrawnCaption.cs`):
+    crown, name, minimize, close (red on hover). `ELITEMIC_SYSTEM_FRAME=1` gives the WM frame back.
+- `crates/elitemic-updater` - `/usr/lib/elitemic/elitemic-updater`, port of EliteRec's updater: signed
+  manifest (Ed25519 envelope, same format as EliteSIP/EliteRec, own key) at
+  `releases/elitemic/linux/current.json`, package only from the same host and directory, sha256 and
+  size from the manifest, installs via `systemd-run ... apt-get`, then checks dpkg's version, closes and
+  restarts the tray of every user. systemd units in `packaging/systemd` (timer 4 h, `.path` on
+  `/var/lib/elitemic/updates/update-requested`), status line in `/var/lib/elitemic/updates/status`.
+  Channel settings `/usr/lib/elitemic/provisioning.json` (0600; Basic pair shared with EliteSIP/EliteRec)
+  are added by `package-deb.py --provisioning`; without them the timer stays off.
+  Also the release tool: `keygen|public|hash|sign|verify`. Server side: branch `elitemic/releases`
+  of `elitesip_update` (GitLab), must be merged and deployed before the first publish.
 - `crates/elitemic-host/src/autostart.rs` - login start: `/etc/xdg/autostart/elitemic-autostart.desktop`
   (`elitemic-gui --tray`), switched off per user by a same-named `Hidden=true` file in `~/.config/autostart`.
   Windows: `HKCU\...\Run\EliteMic` (code present, switch hidden until Windows has a tray).
@@ -51,6 +69,12 @@ Product context: `PRODUCT.md`. UI language: Russian only.
 - Window preview on macOS (no sound server needed): `cargo run -p elitemic-gui -- --demo testdata/classroom_n20.wav`
   Flags: `--light|--dark`, `--tuning`, `--screenshot out.ppm --after SECONDS` (then `ffmpeg -i out.ppm out.png`).
 - Icons: `elitemic-gui --icon packaging/icons/elitemic.svg`, `elitemic-gui --icon x.pam 128`.
+- Updates end to end: `scripts/update-e2e.sh ubuntu:20.04` (test CA + channel in the container:
+  nothing there, foreign signature, tampered package, good release, again).
+- Release: `scripts/release.sh --version X.Y.Z` then `scripts/publish.sh --version X.Y.Z`
+  (keys in `~/.config/EliteMic-release`, publish credentials in `~/.config/EliteSIP-release/publish.local.json`).
+- Toolchain: `rust-toolchain.toml` pins stable; `cargo clippy --workspace --all-targets` is clean on
+  Linux and `--target x86_64-pc-windows-gnu`.
 - Linux build (cross, glibc 2.31): `scripts/build-linux.sh` (one-time setup in its header; needs the `stable`
   toolchain; on a Linux host without pip, fetch the wheels with `docker run python:3.12-slim pip install --target`
   and symlink `cargo-zigbuild` and `ziglang/zig` into `/tmp/elitemic-zig/bin`), then `python3 scripts/package-deb.py` -> `dist/elitemic_<ver>_amd64.deb`.
@@ -107,12 +131,15 @@ Windows: cross-built only, not yet run on a real Windows machine.
   image, usage in its header). Result on synthetic mixes: Whisper never transcribes a neighbour 20+ dB
   quieter, filtered or not; a neighbour as loud as the speaker's quiet phrases is transcribed either way
   (level cannot tell them apart). The filter costs a few own words: first consonant after a pause
-  ("Понял" -> "Онил") and quiet phrases - a 10-20 ms look-ahead on the gate is the next thing to try.
+  ("Понял" -> "Онил") and quiet phrases. Fixed by the gate's 20 ms look-ahead (`LOOKAHEAD` in
+  `elitemic-dsp`): own words 132 -> 141 of 216 (unfiltered 137), neighbour words 36 -> 34 of 207
+  (`out/asr-base-v7.txt`). Costs 20 ms latency (filter total ~30 ms).
 - `out/dyn/sim.py` replays `elitemic process --trace` CSVs through gate variants in Python (own speech
   lost % vs neighbour passed %) - try gate changes there first.
 - `activate()` must not forget the learned voice (servers re-activate filters on suspend/resume).
 - Never `pkill -f elitemic-gui` from a shell whose command line contains that name: it kills the shell.
   Use `pgrep -x elitemic-gui` / the `quit` message.
+- Licence like EliteSIP: public repository, proprietary (`packaging/debian/copyright`), no LICENSE file.
 - Disk on the dev Mac is nearly full: delete `target/debug` and `target/*/release/deps` after builds.
 - Windows: zig ignores rustc's .def file, so `crates/elitemic-apo/exports.def` is passed by build.rs.
 - Windows: the APO runs inside audiodg.exe; never allocate or log in `APOProcess` (panics are

@@ -56,7 +56,7 @@ impl Value {
         if self.kind != REG_SZ.0 && self.kind != REG_EXPAND_SZ.0 && self.kind != REG_MULTI_SZ.0 {
             return None;
         }
-        let wide: Vec<u16> = self.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let wide: Vec<u16> = self.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         Some(String::from_utf16_lossy(wide.split(|c| *c == 0).next().unwrap_or(&[])))
     }
 

@@ -36,7 +36,7 @@ impl Com {
 }
 
 fn enumerator() -> Result<IMMDeviceEnumerator> {
-    Ok(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")?)
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")
 }
 
 fn id_of(device: &IMMDevice) -> Result<String> {

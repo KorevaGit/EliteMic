@@ -234,7 +234,7 @@ impl IAudioProcessingObjectRT_Impl for Apo_Impl {
         unsafe {
             if input.u32BufferFlags == BUFFER_SILENT {
                 ptr::write_bytes(dst, 0, len);
-            } else if src != dst as *const f32 {
+            } else if !std::ptr::eq(src, dst) {
                 ptr::copy_nonoverlapping(src, dst, len);
             }
         }

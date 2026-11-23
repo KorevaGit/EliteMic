@@ -252,8 +252,8 @@ mod tests {
         for block in buffer.chunks_mut(2 * 441) {
             device.process(block, |_| {});
         }
-        for (frame, want) in buffer.chunks_exact(2).zip(&expected) {
-            assert_eq!(frame, [*want, *want]);
+        for (frame, want) in buffer.as_chunks::<2>().0.iter().zip(&expected) {
+            assert_eq!(*frame, [*want, *want]);
         }
     }
 

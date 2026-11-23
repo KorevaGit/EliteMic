@@ -5,6 +5,7 @@
 ## Platform
 
 Linux desktop (Linux Mint 20-22+, Debian 11-13), X11 and Wayland; Windows 10/11 x64. Not web, not mobile.
+Updates come from the EliteSIP update channel, next to EliteSIP and EliteRec (Linux; Windows later).
 
 ## Stack
 
@@ -46,7 +47,7 @@ APOs, so the trainer must record in shared mode.
 - Latency budget for live speech: under 50 ms (filter adds 10-20 ms).
 - New person at the seat: "forget the voice" (window button or `elitemic reset`).
 - Interface language: Russian only.
-- Open source.
+- Not free software, like EliteSIP: the source is public, the rights are reserved (`README.md`).
 
 ## Brand Commitments
 

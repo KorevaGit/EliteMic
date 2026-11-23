@@ -225,7 +225,7 @@ impl Link {
 impl Drop for Feed {
     fn drop(&mut self) {
         let s = self.link.shared();
-        let _ = s.instances.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+        let _ = s.instances.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
         let _ = s.publisher.compare_exchange(self.id, 0, Relaxed, Relaxed);
     }
 }
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(next, HISTORY as u64 + 10);
         assert_eq!(out.len(), HISTORY - 1);
         let last = HISTORY + 9;
-        assert_eq!(*out.last().unwrap(), Sample { level_db: -((last % 50) as f32), open: last % 2 == 0 });
+        assert_eq!(*out.last().unwrap(), Sample { level_db: -((last % 50) as f32), open: last.is_multiple_of(2) });
 
         out.clear();
         feed.publish(&info(-5.0, true), false);

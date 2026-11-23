@@ -11,6 +11,11 @@ pub const FRAME: usize = DenoiseState::FRAME_SIZE;
 pub const FRAME_MS: f32 = 1000.0 * FRAME as f32 / SAMPLE_RATE as f32;
 
 const PCM_SCALE: f32 = 32768.0;
+/// The gate decides this many frames ahead of the sound it lets out (20 ms): the first
+/// consonant after a pause is quieter than the vowel that opens the gate and used to be cut
+/// ("Понял" heard as "Онил"). Costs the same 20 ms of latency; the trainer only records.
+pub const LOOKAHEAD: usize = 2;
+const RING: usize = LOOKAHEAD + 1;
 const ATTACK_MS: f32 = 5.0;
 const RELEASE_MS: f32 = 50.0;
 
@@ -40,6 +45,12 @@ pub struct Engine {
     params: Params,
     scaled: [f32; FRAME],
     gain: f32,
+    /// The last `RING` frames: denoised (PCM scale), the raw input (for bypass) and the gate's
+    /// attenuation for each. The oldest one goes out, with the most open attenuation of all.
+    denoised: [[f32; FRAME]; RING],
+    raw: [[f32; FRAME]; RING],
+    cuts: [f32; RING],
+    head: usize,
 }
 
 impl Default for Engine {
@@ -56,7 +67,16 @@ impl Engine {
             params,
             scaled: [0.0; FRAME],
             gain: params.closed_gain(),
+            denoised: [[0.0; FRAME]; RING],
+            raw: [[0.0; FRAME]; RING],
+            cuts: [params.attenuation_db.max(0.0); RING],
+            head: 0,
         }
+    }
+
+    /// The raw input that matches the last output frame (same delay), for the bypass crossfade.
+    pub fn delayed_input(&self) -> &[f32; FRAME] {
+        &self.raw[(self.head + 1) % RING]
     }
 
     pub fn params(&self) -> Params {
@@ -84,6 +104,9 @@ impl Engine {
     pub fn restart_audio(&mut self) {
         self.denoise = DenoiseState::new();
         self.gain = self.params.closed_gain();
+        self.denoised = [[0.0; FRAME]; RING];
+        self.raw = [[0.0; FRAME]; RING];
+        self.cuts = [self.params.attenuation_db.max(0.0); RING];
     }
 
     pub fn process_frame(&mut self, input: &[f32], output: &mut [f32]) -> FrameInfo {
@@ -93,15 +116,23 @@ impl Engine {
             *dst = if src.is_finite() { src.clamp(-1.0, 1.0) * PCM_SCALE } else { 0.0 };
         }
         let input_db = power_db(&self.scaled, PCM_SCALE);
-        let vad = self.denoise.process_frame(output, &self.scaled);
-        let level_db = power_db(output, PCM_SCALE);
+        self.head = (self.head + 1) % RING;
+        let slot = self.head;
+        let vad = self.denoise.process_frame(&mut self.denoised[slot], &self.scaled);
+        for (raw, src) in self.raw[slot].iter_mut().zip(&self.scaled) {
+            *raw = src / PCM_SCALE;
+        }
+        let level_db = power_db(&self.denoised[slot], PCM_SCALE);
         let threshold_db = self.gate.threshold_db(&self.params);
         let open = self.gate.update(vad, level_db, &self.params);
-        let target = 10f32.powf(-self.gate.cut_db() / 20.0);
+        self.cuts[slot] = self.gate.cut_db();
+        let oldest = (slot + 1) % RING;
+        let cut = self.cuts.iter().copied().fold(f32::MAX, f32::min);
+        let target = 10f32.powf(-cut / 20.0);
         let coef = smoothing(if target >= self.gain { ATTACK_MS } else { RELEASE_MS });
-        for s in output.iter_mut() {
+        for (s, d) in output.iter_mut().zip(&self.denoised[oldest]) {
             self.gain += (target - self.gain) * coef;
-            *s = (*s / PCM_SCALE * self.gain).clamp(-1.0, 1.0);
+            *s = (d / PCM_SCALE * self.gain).clamp(-1.0, 1.0);
         }
         FrameInfo {
             vad,
@@ -195,9 +226,8 @@ impl Processor {
             return;
         }
         let step = (target - self.mix) / FRAME as f32;
-        for (out, raw) in self.frame_out.iter_mut().zip(&self.frame_in) {
+        for (out, raw) in self.frame_out.iter_mut().zip(self.engine.delayed_input()) {
             self.mix += step;
-            let raw = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
             *out = *out * self.mix + raw * (1.0 - self.mix);
         }
         self.mix = target;
@@ -257,6 +287,32 @@ mod tests {
     }
 
     #[test]
+    fn gate_opens_before_the_sound_that_opens_it() {
+        // Quiet onset (too quiet to open the gate on its own) right before a loud vowel.
+        let params = Params::default();
+        let mut engine = Engine::new(params);
+        engine.remember_speaker(-20.0);
+        let mut input = vec![0.0f32; FRAME * 30];
+        let onset = noise(FRAME * 2, 0.004);
+        let vowel: Vec<f32> = (0..FRAME * 20).map(|i| 0.2 * (i as f32 * 0.05).sin() * (1.0 + 0.3 * (i as f32 * 0.003).sin())).collect();
+        input[FRAME * 6..FRAME * 8].copy_from_slice(&onset);
+        input[FRAME * 8..FRAME * 28].copy_from_slice(&vowel);
+        let mut gains = Vec::new();
+        for chunk in input.chunks(FRAME) {
+            let mut out = [0.0; FRAME];
+            engine.process_frame(chunk, &mut out);
+            gains.push(engine.gain);
+        }
+        // Output frame k carries input frame k - LOOKAHEAD: the onset (input 6..8) goes out at 8..10.
+        let first_open = engine_open_frame(&gains);
+        assert!(first_open <= 8 + LOOKAHEAD, "gate open from output frame {first_open}, the onset left at {}", 6 + LOOKAHEAD);
+    }
+
+    fn engine_open_frame(gains: &[f32]) -> usize {
+        gains.iter().position(|g| *g > 0.5).unwrap_or(usize::MAX)
+    }
+
+    #[test]
     fn silence_and_garbage_stay_finite() {
         let mut processor = Processor::default();
         let mut input = vec![0.0; FRAME * 4];
@@ -276,20 +332,22 @@ mod tests {
         processor.reset();
         let mut output = vec![0.0; input.len()];
         processor.process(&input, &mut output);
-        assert_eq!(&output[FRAME..], &input[..input.len() - FRAME]);
+        let delay = FRAME * (1 + LOOKAHEAD);
+        assert_eq!(&output[delay..], &input[..input.len() - delay]);
     }
 
     #[test]
     fn toggling_bypass_crossfades_within_one_frame() {
-        let input = vec![0.5; FRAME * 6];
+        // Long enough for RNNoise's start-up transient to pass before the toggle.
+        let input = vec![0.5; FRAME * 12];
         let mut processor = Processor::default();
         let mut output = vec![0.0; input.len()];
-        processor.process(&input[..FRAME * 3], &mut output[..FRAME * 3]);
+        processor.process(&input[..FRAME * 9], &mut output[..FRAME * 9]);
         processor.set_bypass(true);
-        processor.process(&input[FRAME * 3..], &mut output[FRAME * 3..]);
-        let fade = &output[FRAME * 4..FRAME * 5];
+        processor.process(&input[FRAME * 9..], &mut output[FRAME * 9..]);
+        let fade = &output[FRAME * 10..FRAME * 11];
         assert!(fade.windows(2).all(|w| w[1] >= w[0] - 1e-6), "crossfade is monotonic");
-        assert!(output[FRAME * 5..].iter().all(|s| (*s - 0.5).abs() < 1e-6));
+        assert!(output[FRAME * 11..].iter().all(|s| (*s - 0.5).abs() < 1e-6));
     }
 
     #[test]

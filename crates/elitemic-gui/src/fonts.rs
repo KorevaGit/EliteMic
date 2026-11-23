@@ -29,7 +29,7 @@ const STRONG: &[&str] = &[
 fn load(paths: &[&str], weight: f32) -> Option<FontData> {
     paths.iter().find_map(|path| {
         let data = FontData::from_owned(fs::read(path).ok()?);
-        let variable = data.variation_axes().iter().any(|axis| axis.tag.to_string() == "wght");
+        let variable = data.variation_axes().iter().any(|axis| axis.tag == "wght");
         Some(if variable { data.tweak(FontTweak { coords: VariationCoords::new([(b"wght", weight)]), ..Default::default() }) } else { data })
     })
 }

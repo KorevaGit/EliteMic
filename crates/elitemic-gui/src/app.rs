@@ -80,8 +80,11 @@ pub struct App {
     /// `None` where login start is not offered (Windows, until it has a tray).
     autostart: Option<bool>,
     /// When "Проверить обновления" was pressed; the status is awaited until it is newer.
+    #[cfg_attr(windows, allow(dead_code))]
     update_asked: Option<std::time::SystemTime>,
+    #[cfg_attr(windows, allow(dead_code))]
     update_status: Option<String>,
+    #[cfg_attr(windows, allow(dead_code))]
     update_polled: Instant,
 }
 
@@ -111,7 +114,7 @@ fn desktop_palette() -> Palette {
         .filter(|t| !t.trim().is_empty())
         .or_else(|| query("org.gnome.desktop.interface", "color-scheme"))
         .or_else(|| query("org.gnome.desktop.interface", "gtk-theme"))
-        .map_or(true, |t| t.contains("dark"));
+        .is_none_or(|t| t.contains("dark"));
     if dark {
         DARK
     } else {
@@ -280,7 +283,7 @@ impl App {
         let p = t.p;
         let ctx = ui.ctx().clone();
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(WIDTH, CAPTION));
-        let drag = ui.interact(rect, egui::Id::new("caption"), Sense::click_and_drag());
+        let drag = ui.interact(rect, egui::Id::unique("elitemic-caption"), Sense::click_and_drag());
         if drag.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }

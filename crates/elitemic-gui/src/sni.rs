@@ -273,7 +273,7 @@ impl TrayIcon {
             let mut look = self.look.lock().unwrap();
             look.tooltip = tooltip.to_string();
             look.size = size as i32;
-            look.argb = rgba.chunks_exact(4).flat_map(|c| [c[3], c[0], c[1], c[2]]).collect();
+            look.argb = rgba.as_chunks::<4>().0.iter().flat_map(|c| [c[3], c[0], c[1], c[2]]).collect();
         }
         if self.xapp {
             // Cinnamon caches icons by file name: alternate two names so a change shows.
