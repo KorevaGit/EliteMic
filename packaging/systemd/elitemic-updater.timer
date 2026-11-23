@@ -1,0 +1,12 @@
+# Раз в 4 часа и через 5 минут после загрузки (как у EliteSIP и EliteRec). Кнопка «Проверить
+# обновления» и запуск трея не ждут такта: их отметка будит службу сразу (elitemic-updater.path).
+[Unit]
+Description=EliteMic — проверка обновлений по расписанию
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=4h
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

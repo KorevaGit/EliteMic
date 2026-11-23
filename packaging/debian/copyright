@@ -1,0 +1,16 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: EliteMic
+Comment:
+ Шумоподавление микрофона EliteMic для Linux. Программа не свободная:
+ распространяется только среди рабочих мест заказчика, ставит её администратор.
+ Сторонние компоненты, вкомпилированные в программы, идут под своими лицензиями:
+ RNNoise/nnnoiseless (BSD-3-Clause), egui и eframe (MIT OR Apache-2.0),
+ zbus (MIT), ureq и rustls (MIT OR Apache-2.0), ring (ISC и др.),
+ ed25519-dalek (BSD-3-Clause), остальные крейты Rust — MIT/Apache-2.0/Zlib/BSD
+ (полный список: cargo metadata в репозитории).
+
+Files: *
+Copyright: EliteSIP
+License: proprietary
+ Все права защищены. Копирование, распространение и изменение без
+ письменного разрешения правообладателя запрещены.

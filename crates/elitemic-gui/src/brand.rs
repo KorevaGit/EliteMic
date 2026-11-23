@@ -80,35 +80,49 @@ pub fn paint(painter: &Painter, rect: Rect, color: Color32) {
 
 /// Window icon: the mark in champagne on a dark graphite tile, rasterised without a GPU.
 pub fn icon_rgba(size: usize) -> Vec<u8> {
+    raster(size, 0.18, true, [0xd8, 0xc6, 0xa5])
+}
+
+/// Tray icon: the mark alone on a transparent background, in the state colour.
+pub fn mark_rgba(size: usize, rgb: [u8; 3]) -> Vec<u8> {
+    raster(size, 0.03, false, rgb)
+}
+
+fn raster(size: usize, inset: f32, tile: bool, mark: [u8; 3]) -> Vec<u8> {
     let lines = polylines();
     let scale = size as f32 / 32.0;
-    let inset = 0.18 * size as f32;
+    let inset = inset * size as f32;
     let mark_scale = (size as f32 - 2.0 * inset) / 32.0;
     let segments: Vec<(Pos2, Pos2)> = lines
         .iter()
         .flat_map(|l| l.windows(2).map(|w| (w[0], w[1])))
         .map(|(a, b)| (pos2(inset + a.x * mark_scale, inset + a.y * mark_scale), pos2(inset + b.x * mark_scale, inset + b.y * mark_scale)))
         .collect();
-    let half = LINE_WIDTH * mark_scale / 2.0;
+    // Alone the line has to carry the icon at 16-24 px: a little heavier than on the tile.
+    let half = LINE_WIDTH * mark_scale * if tile { 0.5 } else { 0.6 };
     let radius = 7.0 * scale;
     let mut rgba = vec![0u8; size * size * 4];
     for y in 0..size {
         for x in 0..size {
             let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
             let s = size as f32;
-            let cx = p.x.clamp(radius, s - radius);
-            let cy = p.y.clamp(radius, s - radius);
-            let tile = (radius - p.distance(pos2(cx, cy)) + 0.5).clamp(0.0, 1.0);
-            let t = p.y / s;
-            let base = [0x3a as f32 * (1.0 - t) + 0x1c as f32 * t; 3];
             let d = segments.iter().map(|&(a, b)| distance_to_segment(p, a, b)).fold(f32::MAX, f32::min);
             let ink = (half - d + 0.5).clamp(0.0, 1.0);
-            let mark = [0xd8 as f32, 0xc6 as f32, 0xa5 as f32];
             let i = (y * size + x) * 4;
-            for c in 0..3 {
-                rgba[i + c] = (base[c] * (1.0 - ink) + mark[c] * ink) as u8;
+            if tile {
+                let cx = p.x.clamp(radius, s - radius);
+                let cy = p.y.clamp(radius, s - radius);
+                let coverage = (radius - p.distance(pos2(cx, cy)) + 0.5).clamp(0.0, 1.0);
+                let t = p.y / s;
+                let base = 0x3a as f32 * (1.0 - t) + 0x1c as f32 * t;
+                for c in 0..3 {
+                    rgba[i + c] = (base * (1.0 - ink) + mark[c] as f32 * ink) as u8;
+                }
+                rgba[i + 3] = (coverage * 255.0) as u8;
+            } else {
+                rgba[i..i + 3].copy_from_slice(&mark);
+                rgba[i + 3] = (ink * 255.0) as u8;
             }
-            rgba[i + 3] = (tile * 255.0) as u8;
         }
     }
     rgba

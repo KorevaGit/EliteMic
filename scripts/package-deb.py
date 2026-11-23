@@ -2,7 +2,11 @@
 """Builds dist/elitemic_<version>_amd64.deb from the Linux binaries without dpkg (works on macOS).
 
 Run scripts/build-linux.sh first.
+  scripts/package-deb.py [--provisioning FILE] [--output DIR]
+--provisioning: the channel settings (~/.config/EliteMic-release/provisioning.json, outside Git);
+without it the package has no updates (the timer is not enabled).
 """
+import argparse
 import gzip
 import hashlib
 import io
@@ -21,32 +25,29 @@ FILES = [
     ("usr/bin/elitemic", BIN / "elitemic", 0o755),
     ("usr/bin/elitemic-gui", BIN / "elitemic-gui", 0o755),
     ("usr/lib/ladspa/libelitemic_ladspa.so", BIN / "libelitemic_ladspa.so", 0o644),
+    ("usr/lib/elitemic/elitemic-updater", BIN / "elitemic-updater", 0o755),
+    *[(f"usr/lib/systemd/system/elitemic-updater.{u}", PKG / f"systemd/elitemic-updater.{u}", 0o644) for u in ("service", "timer", "path")],
+    ("usr/share/doc/elitemic/copyright", PKG / "debian/copyright", 0o644),
     ("usr/share/applications/elitemic.desktop", PKG / "elitemic.desktop", 0o644),
     ("etc/xdg/autostart/elitemic-autostart.desktop", PKG / "elitemic-autostart.desktop", 0o644),
     ("usr/share/icons/hicolor/scalable/apps/elitemic.svg", PKG / "icons/elitemic.svg", 0o644),
     *[(f"usr/share/icons/hicolor/{s}x{s}/apps/elitemic.png", PKG / f"icons/elitemic-{s}.png", 0o644) for s in (48, 64, 128, 256)],
 ]
 
-CONTROL = f"""Package: elitemic
-Version: {VERSION}
+CONTROL = """Package: elitemic
+Version: {version}
 Architecture: amd64
-Maintainer: EliteMic <elitemic@localhost>
+Maintainer: EliteSIP <korolkovzzz@gmail.com>
 Depends: libc6 (>= 2.30), pulseaudio-utils, libgl1, libegl1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon-x11-0
 Section: sound
 Priority: optional
-Installed-Size: {{size}}
+Installed-Size: {size}
 Description: virtual microphone that keeps only the headset wearer's voice
  EliteMic creates a virtual microphone in PulseAudio or PipeWire that removes
  noise (RNNoise) and mutes voices that are much quieter than the person
  speaking into the headset, such as neighbours in a classroom.
 """
 
-POSTINST = """#!/bin/sh
-set -e
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
-fi
-"""
 
 
 def info(name, size=0, mode=0o644, kind=tarfile.REGTYPE):
@@ -76,8 +77,19 @@ def ar_member(name, data):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--provisioning", type=Path)
+    parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--version", help="override the version (update tests only)")
+    args = parser.parse_args()
+    global VERSION
+    VERSION = args.version or VERSION
+    files = list(FILES)
+    if args.provisioning:
+        # Holds the channel's Basic pair: readable by root only (the updater), not by trainees.
+        files.append(("usr/lib/elitemic/provisioning.json", args.provisioning, 0o600))
     data_entries, dirs, md5 = [], set(), []
-    for target, source, mode in FILES:
+    for target, source, mode in files:
         parts = target.split("/")
         for i in range(1, len(parts)):
             d = "./" + "/".join(parts[:i]) + "/"
@@ -91,13 +103,13 @@ def main():
     size_kb = sum(len(c) for _, c, _ in data_entries if c is not None) // 1024 + 1
     control = [
         ("./", None, 0o755),
-        ("./control", CONTROL.format(size=size_kb).encode(), 0o644),
+        ("./control", CONTROL.format(size=size_kb, version=VERSION).encode(), 0o644),
         ("./md5sums", "".join(md5).encode(), 0o644),
         ("./conffiles", b"/etc/xdg/autostart/elitemic-autostart.desktop\n", 0o644),
-        ("./postinst", POSTINST.encode(), 0o755),
+        *[(f"./{name}", (PKG / "debian" / name).read_bytes(), 0o755) for name in ("postinst", "prerm", "postrm")],
     ]
     deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + ar_member("control.tar.gz", tar_gz(control)) + ar_member("data.tar.gz", tar_gz(data_entries))
-    out = ROOT / "dist" / f"elitemic_{VERSION}_amd64.deb"
+    out = args.output / f"elitemic_{VERSION}_amd64.deb"
     out.parent.mkdir(exist_ok=True)
     out.write_bytes(deb)
     print(f"{out} ({len(deb) // 1024} KiB)")

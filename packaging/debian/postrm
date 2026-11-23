@@ -1,0 +1,15 @@
+#!/bin/sh
+# После удаления systemd забывает службы; purge убирает /var/lib/elitemic (скачанные пакеты,
+# отметки). Настройки учеников в их профилях пакет не трогает.
+set -e
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+esac
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/elitemic
+fi
+exit 0

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, vec2, Align, Color32, Frame, Layout, Margin, RichText, Sense, Ui, ViewportCommand};
+use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, StrokeKind, Ui, ViewportCommand};
 use elitemic_dsp::Params;
 use elitemic_host::link::{Sample, Snapshot};
 use elitemic_host::settings::{Settings, ThemeChoice};
@@ -15,7 +15,7 @@ use elitemic_host::mic::{MicState, Status};
 use crate::backend::{Backend, Reply, Request};
 use crate::meter::{self, Strip, KEEP_FRAMES};
 use crate::theme::{bold, body, Palette, Theme, DARK, LIGHT};
-use crate::widgets::{button, caption, card, choice, icon_button, slider, switch, Glyph};
+use crate::widgets::{button, caption, caption_button, card, choice, icon_button, slider, switch, Glyph};
 use crate::{brand, fonts};
 
 pub struct Options {
@@ -47,6 +47,13 @@ mod text {
 }
 
 pub const WIDTH: f32 = 360.0;
+const CAPTION: f32 = 32.0;
+
+/// The window draws its own caption on Linux, like EliteSIP (`Theme/DrawnCaption.cs`);
+/// `ELITEMIC_SYSTEM_FRAME=1` gives the desktop's frame back. Windows keeps the system frame.
+pub fn drawn_caption() -> bool {
+    cfg!(unix) && std::env::var("ELITEMIC_SYSTEM_FRAME").as_deref() != Ok("1")
+}
 const MARGIN: f32 = 14.0;
 const REFRESH: Duration = Duration::from_secs(3);
 const IDLE_AFTER: Duration = Duration::from_millis(1500);
@@ -72,6 +79,10 @@ pub struct App {
     shot_requested: bool,
     /// `None` where login start is not offered (Windows, until it has a tray).
     autostart: Option<bool>,
+    /// When "Проверить обновления" was pressed; the status is awaited until it is newer.
+    update_asked: Option<std::time::SystemTime>,
+    update_status: Option<String>,
+    update_polled: Instant,
 }
 
 /// Windows' "app mode" (Settings → Personalization → Colors), so the window matches.
@@ -108,16 +119,19 @@ fn desktop_palette() -> Palette {
     }
 }
 
-fn palette(options: &Options, choice: ThemeChoice) -> Palette {
-    options.palette.unwrap_or_else(|| match choice {
+pub fn palette_for(choice: ThemeChoice) -> Palette {
+    match choice {
         ThemeChoice::Light => LIGHT,
         ThemeChoice::Dark => DARK,
-        ThemeChoice::Auto if options.demo.is_some() => DARK,
         ThemeChoice::Auto => desktop_palette(),
-    })
+    }
 }
 
-fn make_theme(ctx: &egui::Context, palette: Palette) -> Theme {
+fn palette(options: &Options, choice: ThemeChoice) -> Palette {
+    options.palette.unwrap_or_else(|| if options.demo.is_some() && choice == ThemeChoice::Auto { DARK } else { palette_for(choice) })
+}
+
+pub fn make_theme(ctx: &egui::Context, palette: Palette) -> Theme {
     ctx.set_theme(if palette.dark { egui::Theme::Dark } else { egui::Theme::Light });
     Theme::new(ctx, palette)
 }
@@ -163,6 +177,9 @@ impl App {
         backend.send(Request::Refresh);
         let autostart = cfg!(target_os = "linux").then(|| options.demo.is_none() && elitemic_host::autostart::is_enabled());
         Self {
+            update_asked: None,
+            update_status: None,
+            update_polled: Instant::now() - REFRESH,
             autostart,
             tuning: options.tuning,
             options,
@@ -258,12 +275,41 @@ impl App {
         self.last_audio.is_some_and(|t| t.elapsed() < IDLE_AFTER)
     }
 
+    /// Crown, name, minimize and close; dragging it moves the window (the WM does the move).
+    fn caption(&mut self, ui: &mut Ui, t: &Theme) {
+        let p = t.p;
+        let ctx = ui.ctx().clone();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(WIDTH, CAPTION));
+        let drag = ui.interact(rect, egui::Id::new("caption"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        let crown = egui::Rect::from_min_size(egui::pos2(9.0, (CAPTION - 15.0) / 2.0), vec2(15.0, 15.0));
+        brand::paint(ui.painter(), crown, p.ink);
+        ui.painter().text(egui::pos2(crown.right() + 7.0, CAPTION / 2.0), egui::Align2::LEFT_CENTER, "EliteMic", bold(14.0), p.ink);
+        let buttons = egui::Rect::from_min_max(egui::pos2(WIDTH - 2.0 * 38.0, 0.0), egui::pos2(WIDTH, CAPTION));
+        // A child that the panel does not allocate: the buttons reach the window edge, past
+        // the content margin, without widening the content.
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(buttons).layout(Layout::left_to_right(Align::Center)));
+        row.spacing_mut().item_spacing.x = 0.0;
+        if caption_button(&mut row, t, Glyph::Minimize, "Свернуть").clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        if caption_button(&mut row, t, Glyph::Close, "Закрыть (EliteMic останется в трее)").clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     fn header(&mut self, ui: &mut Ui, t: &Theme) {
         let p = t.p;
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            brand::paint(ui.painter(), rect, p.champagne);
-            ui.label(RichText::new("EliteMic").font(bold(15.0)).color(p.ink));
+            if drawn_caption() {
+                ui.label(RichText::new("Убирать голоса вокруг").font(body(13.0)).color(p.ink));
+            } else {
+                let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                brand::paint(ui.painter(), rect, p.champagne);
+                ui.label(RichText::new("EliteMic").font(bold(15.0)).color(p.ink));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut on = !self.settings.bypass;
                 let enabled = matches!(&self.status, Some(Ok(s)) if s.state == MicState::On);
@@ -439,6 +485,7 @@ impl App {
                 }
             }
         });
+        self.updates(ui, t);
         if let Some(mut on) = self.autostart {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -455,6 +502,54 @@ impl App {
                 });
             });
         }
+    }
+
+    /// Version and the channel, as in EliteSIP and EliteRec settings: the button wakes the
+    /// updater service, its answer appears under it.
+    #[cfg(unix)]
+    fn updates(&mut self, ui: &mut Ui, t: &Theme) {
+        use elitemic_host::update;
+        let p = t.p;
+        let available = self.options.demo.is_none() && update::is_available();
+        if self.update_polled.elapsed() >= REFRESH {
+            self.update_polled = Instant::now();
+            let status = update::status();
+            let fresh = |at: std::time::SystemTime| self.update_asked.is_none_or(|asked| at >= asked);
+            match status {
+                Some((line, at)) if fresh(at) => {
+                    self.update_asked = None;
+                    self.update_status = Some(line);
+                }
+                Some((line, _)) if self.update_asked.is_some_and(|a| a.elapsed().is_ok_and(|e| e > Duration::from_secs(90))) => {
+                    self.update_asked = None;
+                    self.update_status = Some(format!("служба обновлений не ответила; последняя проверка: {line}"));
+                }
+                Some((line, _)) if self.update_status.is_none() => self.update_status = Some(line),
+                _ => {}
+            }
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Версия {}", env!("CARGO_PKG_VERSION"))).font(body(12.5)).color(p.ink));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let waiting = self.update_asked.is_some();
+                let label = if waiting { "Проверяю…" } else { "Проверить обновления" };
+                let hint = if available { "Спросить канал обновлений EliteSIP сейчас, не дожидаясь проверки по расписанию" } else { "Обновления приходят только в установленную из пакета программу" };
+                if ui.add_enabled_ui(available && !waiting, |ui| button(ui, t, label)).inner.on_hover_text(hint).clicked() && update::request_check() {
+                    self.update_asked = Some(std::time::SystemTime::now());
+                    self.update_polled = Instant::now();
+                }
+            });
+        });
+        if let Some(line) = self.update_status.as_ref().filter(|_| available) {
+            caption(ui, p.faint, line);
+        }
+    }
+
+    #[cfg(windows)]
+    fn updates(&mut self, ui: &mut Ui, t: &Theme) {
+        ui.add_space(2.0);
+        ui.label(RichText::new(format!("Версия {}", env!("CARGO_PKG_VERSION"))).font(body(12.5)).color(t.p.ink));
     }
 
     fn problem(&mut self, ui: &mut Ui, t: &Theme, title: &str, detail: &str, action: &str, retry: Request) {
@@ -498,7 +593,13 @@ impl eframe::App for App {
         self.poll();
         let t = self.theme.clone().expect("theme");
         let p = t.p;
-        egui::CentralPanel::default().frame(Frame::new().fill(p.window).inner_margin(Margin::same(MARGIN as i8))).show(ui, |ui| {
+        let caption = drawn_caption();
+        let top = if caption { CAPTION + 2.0 } else { MARGIN };
+        let margin = Margin { left: MARGIN as i8, right: MARGIN as i8, top: top as i8, bottom: MARGIN as i8 };
+        egui::CentralPanel::default().frame(Frame::new().fill(p.window).inner_margin(margin)).show(ui, |ui| {
+            if caption {
+                self.caption(ui, &t);
+            }
             self.header(ui, &t);
             ui.add_space(8.0);
             match self.status.clone() {
@@ -524,6 +625,10 @@ impl eframe::App for App {
             let wanted = (ui.cursor().top() - ui.spacing().item_spacing.y + MARGIN).round();
             if ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| (r.height() - wanted).abs() > 1.0) {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, wanted)));
+            }
+            if caption {
+                let edge = ctx.content_rect().shrink(0.5);
+                ui.painter().with_clip_rect(ctx.content_rect()).rect_stroke(edge, CornerRadius::ZERO, Stroke::new(1.0, p.line), StrokeKind::Middle);
             }
         });
         self.screenshot(&ctx);

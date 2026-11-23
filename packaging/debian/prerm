@@ -1,0 +1,12 @@
+#!/bin/sh
+# Перед удалением (не обновлением): такт обновлений больше не нужен.
+set -e
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl disable --now elitemic-updater.timer elitemic-updater.path || true
+            systemctl stop elitemic-updater.service || true
+        fi
+        ;;
+esac
+exit 0

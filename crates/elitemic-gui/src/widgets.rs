@@ -165,9 +165,15 @@ pub fn slider(ui: &mut Ui, theme: &Theme, width: f32, value: &mut f32, range: Ra
 pub enum Glyph {
     Reset,
     Tune,
+    Window,
+    Power,
+    Quit,
+    Check,
+    Minimize,
+    Close,
 }
 
-fn glyph(painter: &Painter, center: egui::Pos2, glyph: Glyph, color: Color32) {
+pub fn glyph(painter: &Painter, center: egui::Pos2, glyph: Glyph, color: Color32) {
     let stroke = Stroke::new(1.6, color);
     match glyph {
         Glyph::Reset => {
@@ -194,6 +200,41 @@ fn glyph(painter: &Painter, center: egui::Pos2, glyph: Glyph, color: Color32) {
                 painter.circle_filled(center + vec2(knob, dy), 2.6, color);
             }
         }
+        Glyph::Window => {
+            let screen = Rect::from_center_size(center - vec2(0.0, 1.5), vec2(14.0, 10.0));
+            painter.rect_stroke(screen, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            painter.line_segment([center + vec2(0.0, 3.5), center + vec2(0.0, 6.0)], stroke);
+            painter.line_segment([center + vec2(-3.5, 6.5), center + vec2(3.5, 6.5)], stroke);
+        }
+        Glyph::Power => {
+            let r = 6.0;
+            let points: Vec<_> = (0..=24)
+                .map(|i| {
+                    let a = (-55.0f32 + 290.0 * i as f32 / 24.0 - 90.0).to_radians();
+                    center + vec2(a.cos(), a.sin()) * r
+                })
+                .collect();
+            painter.add(Shape::line(points, stroke));
+            painter.line_segment([center - vec2(0.0, 7.5), center - vec2(0.0, 1.0)], stroke);
+        }
+        Glyph::Quit => {
+            // A door with an arrow leaving it.
+            painter.add(Shape::line(vec![center + vec2(1.0, -6.5), center + vec2(-6.0, -6.5), center + vec2(-6.0, 6.5), center + vec2(1.0, 6.5)], stroke));
+            painter.line_segment([center + vec2(-2.0, 0.0), center + vec2(7.0, 0.0)], stroke);
+            painter.add(Shape::line(vec![center + vec2(4.0, -3.0), center + vec2(7.0, 0.0), center + vec2(4.0, 3.0)], stroke));
+        }
+        Glyph::Check => {
+            painter.add(Shape::line(vec![center + vec2(-5.0, 0.0), center + vec2(-1.5, 3.5), center + vec2(5.0, -3.5)], stroke));
+        }
+        // Window controls: the 12 px canvas and 1.2 px line of EliteSIP's CaptionGlyph.
+        Glyph::Minimize => {
+            painter.line_segment([center + vec2(-5.0, 0.0), center + vec2(5.0, 0.0)], Stroke::new(1.2, color));
+        }
+        Glyph::Close => {
+            let s = Stroke::new(1.2, color);
+            painter.line_segment([center + vec2(-5.0, -5.0), center + vec2(5.0, 5.0)], s);
+            painter.line_segment([center + vec2(5.0, -5.0), center + vec2(-5.0, 5.0)], s);
+        }
     }
 }
 
@@ -217,4 +258,45 @@ pub fn icon_button(ui: &mut Ui, theme: &Theme, g: Glyph, on: bool, label: &str) 
         focus_ring(painter, theme, rect, RADIUS_CONTROL);
     }
     response
+}
+
+/// A flat row of the tray menu, like EliteSIP's `Button.tray-menu`: glyph, label, optional tick.
+pub fn menu_row(ui: &mut Ui, theme: &Theme, g: Glyph, text: &str, checked: Option<bool>) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| match checked {
+        Some(on) => WidgetInfo::selected(Role::CheckBox, enabled, on, text),
+        None => WidgetInfo::labeled(Role::MenuItem, enabled, text),
+    });
+    let p = &theme.p;
+    let painter = ui.painter();
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), p.hover[1]);
+    }
+    glyph(painter, pos2(rect.left() + 18.0, rect.center().y), g, p.sub);
+    painter.text(pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, text, body(13.0), p.ink);
+    if checked == Some(true) {
+        glyph(painter, pos2(rect.right() - 16.0, rect.center().y), Glyph::Check, p.green);
+    }
+    response
+}
+
+pub fn separator(ui: &mut Ui, theme: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+    ui.painter().hline(rect.left() + 6.0..=rect.right() - 6.0, rect.center().y, Stroke::new(1.0, theme.p.line));
+}
+
+/// A window control of the drawn caption (38×32, flat; close turns red like EliteSIP).
+pub fn caption_button(ui: &mut Ui, theme: &Theme, g: Glyph, label: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(38.0, 32.0), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    let p = &theme.p;
+    let close = matches!(g, Glyph::Close);
+    let hot = response.hovered() || response.is_pointer_button_down_on();
+    if hot {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, if close { Color32::from_rgb(0xb8, 0x33, 0x33) } else { p.hover[1] });
+    }
+    glyph(ui.painter(), rect.center(), g, if hot && close { Color32::WHITE } else { p.sub });
+    response.on_hover_text(label)
 }

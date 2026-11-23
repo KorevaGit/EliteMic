@@ -1,6 +1,7 @@
 //! `elitemic-gui --tray`: started at login. Creates the virtual microphone, then sits in the
-//! tray (StatusNotifierItem, no window, no GL) with "open the window", the filter switch and
-//! "quit". Closing the window leaves this running, so the filter keeps working.
+//! tray (no window, no GL). Left click opens the window, right click EliteMic's own menu
+//! (`elitemic-gui --menu X Y`, drawn like the window). Closing the window leaves this
+//! running, so the filter keeps working.
 
 use std::env;
 use std::process::{self, Command, Stdio};
@@ -10,39 +11,42 @@ use std::time::Duration;
 use elitemic_host::link::Link;
 use elitemic_host::mic::{self, MicState, OnOptions};
 use elitemic_host::settings::Settings;
-use ksni::blocking::TrayMethods;
-use ksni::menu::{CheckmarkItem, StandardItem};
-use ksni::{Icon, MenuItem, ToolTip};
 
 use crate::brand;
 use crate::instance::{self, Role};
+use crate::sni::{Handlers, TrayIcon};
 
-struct Tray {
-    bypass: bool,
-    icons: [Vec<Icon>; 2],
-}
+/// Icon size in pixels; panels scale it down (EliteSIP uses the same).
+const ICON: usize = 64;
+/// Same state colours as the EliteSIP tray: working green, off red.
+const ON: [u8; 3] = [0x00, 0xff, 0x00];
+const OFF: [u8; 3] = [0xff, 0x00, 0x00];
 
-fn icons(dim: bool) -> Vec<Icon> {
-    [22, 32, 48]
-        .into_iter()
-        .map(|size| {
-            let data = brand::icon_rgba(size)
-                .chunks_exact(4)
-                .flat_map(|c| [if dim { c[3] / 2 } else { c[3] }, c[0], c[1], c[2]])
-                .collect();
-            Icon { width: size as i32, height: size as i32, data }
-        })
-        .collect()
-}
-
-fn open_window() {
+fn spawn_self(args: &[&str]) {
     let Ok(exe) = env::current_exe() else { return };
-    if let Ok(mut child) = Command::new(exe).stdin(Stdio::null()).spawn() {
+    if let Ok(mut child) = Command::new(exe).args(args).stdin(Stdio::null()).spawn() {
         thread::spawn(move || child.wait());
     }
 }
 
-fn set_bypass(bypass: bool) {
+pub fn open_window() {
+    spawn_self(&[]);
+}
+
+/// A second right click on the icon closes the open menu instead of opening another one.
+fn open_menu(x: i32, y: i32) {
+    if !instance::send(Role::Menu, "close") {
+        spawn_self(&["--menu", &x.to_string(), &y.to_string()]);
+    }
+}
+
+pub fn quit_everything() {
+    instance::send(Role::Window, "quit");
+    instance::send(Role::Menu, "close");
+    instance::send(Role::Tray, "quit");
+}
+
+pub fn set_bypass(bypass: bool) {
     if let Ok(link) = Link::open() {
         link.set_bypass(bypass);
     }
@@ -51,52 +55,11 @@ fn set_bypass(bypass: bool) {
     let _ = settings.save();
 }
 
-impl ksni::Tray for Tray {
-    fn id(&self) -> String {
-        "elitemic".into()
-    }
-
-    fn title(&self) -> String {
-        "EliteMic".into()
-    }
-
-    fn icon_pixmap(&self) -> Vec<Icon> {
-        self.icons[self.bypass as usize].clone()
-    }
-
-    fn tool_tip(&self) -> ToolTip {
-        let state = if self.bypass { "голоса вокруг не убираются" } else { "убирает голоса вокруг" };
-        ToolTip { title: "EliteMic".into(), description: state.into(), ..Default::default() }
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        open_window();
-    }
-
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
-            StandardItem { label: "Открыть окно".into(), activate: Box::new(|_: &mut Self| open_window()), ..Default::default() }.into(),
-            CheckmarkItem {
-                label: "Убирать голоса вокруг".into(),
-                checked: !self.bypass,
-                activate: Box::new(|this: &mut Self| {
-                    this.bypass = !this.bypass;
-                    set_bypass(this.bypass);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: "Выход".into(),
-                activate: Box::new(|_: &mut Self| {
-                    instance::send(Role::Window, "quit");
-                    process::exit(0);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ]
+pub fn status_text(bypass: bool) -> &'static str {
+    if bypass {
+        "Выключено: голоса вокруг не убираются"
+    } else {
+        "Работает: убирает голоса вокруг"
     }
 }
 
@@ -136,20 +99,22 @@ pub fn run(skip_mic: bool) {
             if !skip_mic {
                 start_mic(&settings);
             }
+            // Like EliteSIP and EliteRec: a minute after login ask the updater to look at the channel.
+            thread::sleep(Duration::from_secs(60));
+            let _ = elitemic_host::update::request_check();
         })
     };
-    let tray = Tray { bypass: settings.bypass, icons: [icons(false), icons(true)] };
-    // At login the panel may come up after us; the tray then appears once it does.
-    let handle = match tray.assume_sni_available(true).spawn() {
-        Ok(handle) => handle,
+    let icons = [brand::mark_rgba(ICON, ON), brand::mark_rgba(ICON, OFF)];
+    let mut icon = match TrayIcon::start(Handlers { activate: Box::new(open_window), menu: Box::new(open_menu) }) {
+        Ok(icon) => icon,
         Err(error) => {
             eprintln!("elitemic: no tray: {error}");
             let _ = starter.join();
             return;
         }
     };
-    let _ = starter.join();
     let mut link = None;
+    let mut shown = None;
     loop {
         if link.is_none() {
             link = Link::open().ok();
@@ -157,16 +122,13 @@ pub fn run(skip_mic: bool) {
                 link.set_bypass(settings.bypass);
             }
         }
-        // The window flips the same switch through the link.
-        if let Some(bypass) = link.as_ref().map(Link::bypass) {
-            if handle.update(|t: &mut Tray| t.bypass).is_some_and(|b| b != bypass) {
-                handle.update(|t: &mut Tray| t.bypass = bypass);
-            }
+        // The window and the menu flip the same switch through the link.
+        let bypass = link.as_ref().map_or(settings.bypass, Link::bypass);
+        if shown != Some(bypass) {
+            shown = Some(bypass);
+            icon.update(&format!("EliteMic — {}", status_text(bypass).to_lowercase()), ICON, &icons[bypass as usize]);
         }
-        if handle.is_closed() {
-            return;
-        }
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(500));
     }
 }
 

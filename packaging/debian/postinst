@@ -1,0 +1,22 @@
+#!/bin/sh
+# После установки и обновления: значки, общий каталог отметок (1777, как /tmp: отметку
+# «проверь обновления» ставит программа ученика без прав администратора) и такт обновлений.
+# Службу обновлений здесь не перезапускаем: при обновлении с канала этот сценарий идёт внутри неё.
+set -e
+case "$1" in
+    configure)
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+        fi
+        install -d -o root -g root -m 0755 /var/lib/elitemic
+        install -d -o root -g root -m 1777 /var/lib/elitemic/updates
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            if [ -f /usr/lib/elitemic/provisioning.json ]; then
+                systemctl enable --now elitemic-updater.timer || true
+                systemctl enable --now elitemic-updater.path || true
+            fi
+        fi
+        ;;
+esac
+exit 0

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/elitemic-dsp", "crates/elitemic-ladspa", "crates/elitemic-cli", "crates/elitemic-host", "crates/elitemic-gui", "crates/elitemic-apo"]
+members = ["crates/elitemic-dsp", "crates/elitemic-ladspa", "crates/elitemic-cli", "crates/elitemic-host", "crates/elitemic-gui", "crates/elitemic-apo", "crates/elitemic-updater"]
 
 [workspace.package]
 version = "0.1.0"

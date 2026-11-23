@@ -1,4 +1,6 @@
 pub mod apo_plan;
+#[cfg(unix)]
+pub mod update;
 pub mod autostart;
 pub mod link;
 #[cfg(unix)]

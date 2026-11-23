@@ -1,0 +1,10 @@
+# Отметка согласия на проверку от окна или трея: служба поднимается сразу.
+[Unit]
+Description=EliteMic — проверка обновлений по просьбе
+
+[Path]
+PathChanged=/var/lib/elitemic/updates/update-requested
+Unit=elitemic-updater.service
+
+[Install]
+WantedBy=paths.target

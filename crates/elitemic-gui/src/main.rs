@@ -7,7 +7,11 @@ mod demo;
 mod fonts;
 #[cfg(target_os = "linux")]
 mod instance;
+#[cfg(target_os = "linux")]
+mod menu;
 mod meter;
+#[cfg(target_os = "linux")]
+mod sni;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -61,6 +65,13 @@ fn options() -> app::Options {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--menu") {
+        let at: Vec<f32> = std::env::args().skip(2).filter_map(|v| v.parse().ok()).collect();
+        let anchor = eframe::egui::pos2(at.first().copied().unwrap_or(0.0), at.get(1).copied().unwrap_or(0.0));
+        let native = eframe::NativeOptions { viewport: menu::viewport(anchor.x, anchor.y), ..Default::default() };
+        return eframe::run_native("EliteMic menu", native, Box::new(move |cc| Ok(Box::new(menu::Menu::new(cc, anchor)))));
+    }
     let options = options();
     // Opening the app again (menu, tray) brings the open window forward.
     #[cfg(target_os = "linux")]
@@ -74,6 +85,7 @@ fn main() -> eframe::Result {
             .with_app_id("elitemic")
             .with_inner_size([app::WIDTH, 260.0])
             .with_resizable(false)
+            .with_decorations(!app::drawn_caption())
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };

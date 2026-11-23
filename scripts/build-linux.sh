@@ -9,4 +9,4 @@ cd "$(dirname "$0")/.."
 ZIG_VENV=${ZIG_VENV:-/tmp/elitemic-zig}
 export PATH="$ZIG_VENV/bin:$HOME/.rustup/toolchains/stable-$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
 cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.31
-ls -la target/x86_64-unknown-linux-gnu/release/{elitemic,elitemic-gui,libelitemic_ladspa.so}
+ls -la target/x86_64-unknown-linux-gnu/release/{elitemic,elitemic-gui,elitemic-updater,libelitemic_ladspa.so}
