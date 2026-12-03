@@ -368,7 +368,8 @@ impl App {
                 let mut chosen = None;
                 let combo_width = ui.available_width() - 2.0 * (30.0 + ui.spacing().item_spacing.x);
                 let selected = current.as_deref().map(name_of).unwrap_or_else(|| "Микрофон не выбран".into());
-                ui.allocate_ui_with_layout(vec2(combo_width, 0.0), Layout::left_to_right(Align::Center), |ui| {
+                let combo_size = vec2(combo_width, ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(combo_size, Layout::left_to_right(Align::Center), |ui| {
                     egui::ComboBox::from_id_salt("microphone")
                         .width(combo_width)
                         .truncate()
@@ -648,7 +649,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn long_microphone_name_keeps_main_card_inside_window_margins() {
+    fn long_microphone_name_keeps_device_row_aligned_and_inside_window_margins() {
         let ctx = egui::Context::default();
         let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/classroom_n20.wav");
         let options = Options { demo: Some(demo), screenshot: None, after: 0.0, tuning: false, palette: Some(DARK) };
@@ -669,6 +670,19 @@ mod tests {
                 });
             });
             output.textures_delta.clear();
+
+            let rectangles = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            });
+            let combo = rectangles.clone().find(|rect| rect.fill == theme.p.control[1]).expect("microphone selector");
+            let mut buttons = rectangles.filter(|rect| rect.fill_texture_id() == theme.control.id());
+            for label in ["reset", "settings"] {
+                let button = buttons.next().expect(label);
+                assert!((combo.rect.center().y - button.rect.center().y).abs() <= 0.5,
+                    "selector center {} differs from {label} center {} at scale {scale}",
+                    combo.rect.center().y, button.rect.center().y);
+            }
         }
     }
 }
