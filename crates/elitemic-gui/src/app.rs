@@ -367,18 +367,22 @@ impl App {
                 let name_of = |name: &str| status.microphones.iter().find(|m| m.name == name).map_or(name.to_string(), |m| m.description.clone());
                 let mut chosen = None;
                 let combo_width = ui.available_width() - 2.0 * (30.0 + ui.spacing().item_spacing.x);
-                egui::ComboBox::from_id_salt("microphone")
-                    .width(combo_width)
-                    .selected_text(current.as_deref().map(name_of).unwrap_or_else(|| "Микрофон не выбран".into()))
-                    .show_ui(ui, |ui| {
-                        for mic in &status.microphones {
-                            if ui.selectable_label(current.as_deref() == Some(mic.name.as_str()), &mic.description).clicked() {
-                                chosen = Some(mic.name.clone());
+                let selected = current.as_deref().map(name_of).unwrap_or_else(|| "Микрофон не выбран".into());
+                ui.allocate_ui_with_layout(vec2(combo_width, 0.0), Layout::left_to_right(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("microphone")
+                        .width(combo_width)
+                        .truncate()
+                        .selected_text(&selected)
+                        .show_ui(ui, |ui| {
+                            for mic in &status.microphones {
+                                if ui.selectable_label(current.as_deref() == Some(mic.name.as_str()), &mic.description).clicked() {
+                                    chosen = Some(mic.name.clone());
+                                }
                             }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Гарнитура, с которой EliteMic берёт звук");
+                        })
+                        .response
+                        .on_hover_text(selected);
+                });
                 if let Some(name) = chosen.filter(|n| current.as_deref() != Some(n.as_str())) {
                     self.settings.source = Some(name);
                     self.save();
@@ -636,5 +640,35 @@ impl eframe::App for App {
         });
         self.screenshot(&ctx);
         ctx.request_repaint_after(Duration::from_millis(40));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_microphone_name_keeps_main_card_inside_window_margins() {
+        let ctx = egui::Context::default();
+        let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/classroom_n20.wav");
+        let options = Options { demo: Some(demo), screenshot: None, after: 0.0, tuning: false, palette: Some(DARK) };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options);
+        let theme = app.theme.clone().unwrap();
+        let mut status = crate::demo::status();
+        status.microphones[0].description = "Гарнитура Logitech USB Headset — Аналоговый стерео".into();
+        for scale in [1.0, 1.25, 2.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 300.0));
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(Frame::new().inner_margin(Margin::same(MARGIN as i8))).show(ui, |ui| {
+                    let right = ui.max_rect().right();
+                    app.main_card(ui, &theme, Some(&status));
+                    assert!(ui.min_rect().right() <= right + 0.5,
+                        "card right edge {} exceeds {} at scale {}", ui.min_rect().right(), right, scale);
+                });
+            });
+            output.textures_delta.clear();
+        }
     }
 }

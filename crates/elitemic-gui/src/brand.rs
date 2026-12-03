@@ -4,6 +4,8 @@
 use eframe::egui::{pos2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 pub const LINE_WIDTH: f32 = 2.3;
+// Match the transparent border of the EliteSIP launcher tile.
+const TILE_INSET: f32 = 1.0 / 80.0;
 
 enum Seg {
     Move(f32, f32),
@@ -85,7 +87,7 @@ pub fn icon_rgba(size: usize) -> Vec<u8> {
 
 /// Tray icon: the mark alone on a transparent background, in the state colour.
 pub fn mark_rgba(size: usize, rgb: [u8; 3]) -> Vec<u8> {
-    raster(size, 0.03, false, rgb)
+    raster(size, 0.055, false, rgb)
 }
 
 fn raster(size: usize, inset: f32, tile: bool, mark: [u8; 3]) -> Vec<u8> {
@@ -100,6 +102,7 @@ fn raster(size: usize, inset: f32, tile: bool, mark: [u8; 3]) -> Vec<u8> {
         .collect();
     // Alone the line has to carry the icon at 16-24 px: a little heavier than on the tile.
     let half = LINE_WIDTH * mark_scale * if tile { 0.5 } else { 0.6 };
+    let tile_inset = size as f32 * TILE_INSET;
     let radius = 7.0 * scale;
     let mut rgba = vec![0u8; size * size * 4];
     for y in 0..size {
@@ -110,8 +113,8 @@ fn raster(size: usize, inset: f32, tile: bool, mark: [u8; 3]) -> Vec<u8> {
             let ink = (half - d + 0.5).clamp(0.0, 1.0);
             let i = (y * size + x) * 4;
             if tile {
-                let cx = p.x.clamp(radius, s - radius);
-                let cy = p.y.clamp(radius, s - radius);
+                let cx = p.x.clamp(tile_inset + radius, s - tile_inset - radius);
+                let cy = p.y.clamp(tile_inset + radius, s - tile_inset - radius);
                 let coverage = (radius - p.distance(pos2(cx, cy)) + 0.5).clamp(0.0, 1.0);
                 let t = p.y / s;
                 let base = 0x3a as f32 * (1.0 - t) + 0x1c as f32 * t;
@@ -149,10 +152,12 @@ pub fn icon_svg() -> String {
         concat!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" width=\"256\" height=\"256\">",
             "<defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#3a3a3a\"/><stop offset=\"1\" stop-color=\"#1c1c1c\"/></linearGradient></defs>",
-            "<rect width=\"32\" height=\"32\" rx=\"7\" fill=\"url(#g)\"/>",
+            "<rect x=\"{tile_inset}\" y=\"{tile_inset}\" width=\"{tile_size}\" height=\"{tile_size}\" rx=\"7\" fill=\"url(#g)\"/>",
             "<g fill=\"none\" stroke=\"#d8c6a5\" stroke-width=\"{:.3}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{}</g></svg>\n"
         ),
         LINE_WIDTH * scale,
-        paths.join("")
+        paths.join(""),
+        tile_inset = TILE_INSET * 32.0,
+        tile_size = 32.0 * (1.0 - 2.0 * TILE_INSET),
     )
 }
