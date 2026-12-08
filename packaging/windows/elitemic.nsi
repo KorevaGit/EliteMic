@@ -47,13 +47,15 @@ FunctionEnd
 ; Files that may be running (window, tray, updater) or loaded into audiodg.exe (the filter)
 ; cannot be overwritten but can be renamed: the running copies keep the old file, the new one
 ; takes over at the next start (the filter: at the Windows audio restart below).
+; No reboot is ever needed: a .old file still in use stays until the next install deletes it
+; (Delete would make the finish page offer a restart).
 !macro Replace NAME
   Delete "$INSTDIR\${NAME}.old"
   ${If} ${FileExists} "$INSTDIR\${NAME}"
     Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.old"
   ${EndIf}
   File "${BIN}\${NAME}"
-  Delete /REBOOTOK "$INSTDIR\${NAME}.old"
+  Delete "$INSTDIR\${NAME}.old"
 !macroend
 
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -100,7 +102,7 @@ Section "EliteMic"
   nsExec::ExecToLog '"$INSTDIR\elitemic.exe" on --all --reload --default'
   Pop $0
   ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "EliteMic установлен, но не подключился к микрофонам (код $0).$\nПерезагрузите компьютер." /SD IDOK
+    MessageBox MB_ICONEXCLAMATION "EliteMic установлен, но пока не подключился к микрофонам (код $0).$\nОн подключится сам в течение 5 минут." /SD IDOK
   ${EndIf}
 
   ; Headsets plugged in later and a deferred audio restart: SYSTEM, at every logon and every 5 minutes.
@@ -126,18 +128,18 @@ Section "Uninstall"
   DeleteRegValue HKLM "${RUN}" "EliteMic"
   DetailPrint "Возвращаю микрофону прежние настройки"
   nsExec::ExecToLog '"$INSTDIR\elitemic.exe" off --no-restart --unregister'
-  Delete /REBOOTOK "$INSTDIR\elitemic_apo.dll"
-  Delete /REBOOTOK "$INSTDIR\elitemic_apo.dll.old"
+  Delete "$INSTDIR\elitemic_apo.dll"
+  Delete "$INSTDIR\elitemic_apo.dll.old"
   Delete "$INSTDIR\elitemic.exe"
   Delete "$INSTDIR\elitemic-gui.exe"
-  Delete /REBOOTOK "$INSTDIR\elitemic-gui.exe.old"
+  Delete "$INSTDIR\elitemic-gui.exe.old"
   Delete "$INSTDIR\elitemic-updater.exe"
-  Delete /REBOOTOK "$INSTDIR\elitemic-updater.exe.old"
+  Delete "$INSTDIR\elitemic-updater.exe.old"
   Delete "$INSTDIR\elitemic.exe.old"
   Delete "$INSTDIR\provisioning.json"
   Delete "$INSTDIR\elitemic.ico"
   Delete "$INSTDIR\uninstall.exe"
-  RMDir /REBOOTOK "$INSTDIR"
+  RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\EliteMic.lnk"
   Delete "$DESKTOP\EliteMic.lnk"
   RMDir /r "$APPDATA\EliteMic"

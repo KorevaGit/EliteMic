@@ -916,7 +916,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elitemic-apo"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "elitemic-dsp",
  "elitemic-host",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "elitemic-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -937,14 +937,14 @@ dependencies = [
 
 [[package]]
 name = "elitemic-dsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "nnnoiseless",
 ]
 
 [[package]]
 name = "elitemic-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "elitemic-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "elitemic-dsp",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "elitemic-ladspa"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "elitemic-dsp",
  "elitemic-host",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "elitemic-updater"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64",
