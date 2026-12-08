@@ -6,8 +6,8 @@ edition.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 eframe = { version = "=0.37.0", default-features = false, features = ["glow", "default_fonts"] }
-elitemic-dsp = { version = "0.2.1", path = "../elitemic-dsp" }
-elitemic-host = { version = "0.2.1", path = "../elitemic-host" }
+elitemic-dsp = { version = "0.2.2", path = "../elitemic-dsp" }
+elitemic-host = { version = "0.2.2", path = "../elitemic-host" }
 hound = "3.5.1"
 
 [target.'cfg(windows)'.dependencies]

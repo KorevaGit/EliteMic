@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-elitemic-dsp = { version = "0.2.1", path = "../elitemic-dsp" }
-elitemic-host = { version = "0.2.1", path = "../elitemic-host" }
+elitemic-dsp = { version = "0.2.2", path = "../elitemic-dsp" }
+elitemic-host = { version = "0.2.2", path = "../elitemic-host" }
 ladspa = "0.3.4"
 
 [lib]

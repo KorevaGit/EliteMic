@@ -83,6 +83,8 @@ pub struct App {
     update_asked: Option<std::time::SystemTime>,
     update_status: Option<String>,
     update_polled: Instant,
+    /// The height last asked of the window.
+    sized: Option<f32>,
 }
 
 /// Windows' "app mode" (Settings → Personalization → Colors), so the window matches.
@@ -184,6 +186,7 @@ impl App {
             update_asked: None,
             update_status: None,
             update_polled: Instant::now() - REFRESH,
+            sized: None,
             autostart,
             tuning: options.tuning,
             options,
@@ -625,7 +628,11 @@ impl eframe::App for App {
             }
             // The panel's own min_rect spans the window, so measure where the content ended.
             let wanted = (ui.cursor().top() - ui.spacing().item_spacing.y + MARGIN).round();
-            if ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| (r.height() - wanted).abs() > 1.0) {
+            // Once per new height: until the system applies it, the old size is still reported,
+            // and asking again every frame made Windows redraw the window over and over (flicker).
+            let off = ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| (r.height() - wanted).abs() > 1.0);
+            if off && self.sized != Some(wanted) {
+                self.sized = Some(wanted);
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, wanted)));
             }
             if caption {

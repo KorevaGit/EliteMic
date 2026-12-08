@@ -11,6 +11,7 @@
 //! window and menu per user session (named mutexes `Local\EliteMic.{Tray,Window,Menu}`).
 
 use std::env;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use elitemic_host::mic;
 use elitemic_host::settings::Settings;
 use windows::core::{w, HSTRING, PCWSTR};
 // A hidden top-level window, not a message-only one: only those get "TaskbarCreated".
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -41,8 +42,13 @@ const ATTACH_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// Holds a named mutex for the life of the process; false if another process holds it.
 fn claim(name: &str) -> bool {
-    let handle = unsafe { CreateMutexW(None, true, &HSTRING::from(name)) };
-    handle.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+    let Ok(handle) = (unsafe { CreateMutexW(None, true, &HSTRING::from(name)) }) else { return false };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // Not ours: a kept handle would keep the mutex alive after its owner exits.
+        let _ = unsafe { CloseHandle(handle) };
+        return false;
+    }
+    true
 }
 
 /// The menu's single-instance lock; false when a menu is already open.
@@ -104,9 +110,24 @@ pub fn show_existing_window() -> bool {
     true
 }
 
+/// An update renames the running exe to `elitemic-gui.exe.old` and puts the new one in its
+/// place: whatever is started from here is the installed exe, never the old copy.
+fn installed_exe() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    Some(match exe.to_string_lossy().strip_suffix(".old") {
+        Some(path) => PathBuf::from(path),
+        None => exe,
+    })
+}
+
+/// This process runs the renamed old exe: an update has been installed.
+fn replaced() -> bool {
+    env::current_exe().is_ok_and(|exe| exe.to_string_lossy().ends_with(".old"))
+}
+
 fn spawn_self(args: &[&str]) {
     use std::os::windows::process::CommandExt;
-    if let Ok(exe) = env::current_exe() {
+    if let Some(exe) = installed_exe() {
         let _ = Command::new(exe).args(args).creation_flags(0x0000_0008 /* DETACHED_PROCESS */).spawn();
     }
 }
@@ -221,6 +242,14 @@ impl Tray {
     }
 
     fn background(&mut self) {
+        // Updated underneath: hand over to the new version's tray (it waits for this mutex).
+        if replaced() {
+            spawn_self(&[elitemic_host::autostart::TRAY_ARG]);
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            return;
+        }
         if !self.update_asked && self.started.elapsed() >= Duration::from_secs(60) {
             self.update_asked = true;
             let _ = elitemic_host::update::request_check();
@@ -271,8 +300,13 @@ extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM
 }
 
 pub fn run() {
-    if !claim(r"Local\EliteMic.Tray") {
-        return;
+    // A tray replaced by an update exits right after starting this one: wait for it a little.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !claim(r"Local\EliteMic.Tray") {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return };
