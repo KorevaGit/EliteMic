@@ -6,8 +6,9 @@
 //! - when the default microphone has no filter (a headset plugged in later), starts the SYSTEM
 //!   task that puts it on, at most every five minutes.
 //!
-//! Left click opens the window, right click a native menu. One tray and one window per user
-//! session (named mutexes `Local\EliteMic.Tray`, `Local\EliteMic.Window`).
+//! Left click opens the window, right click EliteMic's own menu (`elitemic-gui --menu X Y`, the
+//! same egui popup in the window's theme as on Linux); a second right click closes it. One tray,
+//! window and menu per user session (named mutexes `Local\EliteMic.{Tray,Window,Menu}`).
 
 use std::env;
 use std::process::Command;
@@ -23,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::brand;
@@ -32,18 +34,60 @@ const ON: [u8; 3] = [0x00, 0xff, 0x00];
 const OFF: [u8; 3] = [0xff, 0x00, 0x00];
 const NOTIFY: u32 = WM_APP + 1;
 const TIMER: usize = 1;
-const OPEN: usize = 1;
-const SWITCH: usize = 2;
-const RESET: usize = 3;
-const QUIT: usize = 4;
 pub const TRAY_CLASS: PCWSTR = w!("EliteMicTray");
 pub const WINDOW_TITLE: &str = "EliteMic";
+pub const MENU_TITLE: &str = "EliteMic menu";
 const ATTACH_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// Holds a named mutex for the life of the process; false if another process holds it.
 fn claim(name: &str) -> bool {
     let handle = unsafe { CreateMutexW(None, true, &HSTRING::from(name)) };
     handle.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+}
+
+/// The menu's single-instance lock; false when a menu is already open.
+pub fn claim_menu() -> bool {
+    claim(r"Local\EliteMic.Menu")
+}
+
+fn find(class: PCWSTR, title: &str) -> Option<HWND> {
+    let title = HSTRING::from(title);
+    unsafe { FindWindowW(class, if title.is_empty() { PCWSTR::null() } else { PCWSTR(title.as_ptr()) }) }.ok()
+}
+
+fn close(hwnd: Option<HWND>) {
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn open_window() {
+    spawn_self(&[]);
+}
+
+/// "Выход" in the menu: the window and the tray go; the filter keeps working in the audio engine.
+pub fn quit_everything() {
+    close(find(PCWSTR::null(), WINDOW_TITLE));
+    close(find(TRAY_CLASS, ""));
+}
+
+/// A second right click on the icon closes the open menu instead of opening another one.
+fn open_menu() {
+    if let Some(menu) = find(PCWSTR::null(), MENU_TITLE) {
+        close(Some(menu));
+        return;
+    }
+    let mut at = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut at);
+        // The menu is another process: let it take the focus it needs to close on a click elsewhere.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    // egui places windows in logical points.
+    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    spawn_self(&["--menu", &(at.x as f32 / scale).to_string(), &(at.y as f32 / scale).to_string()]);
 }
 
 /// The window is already open in this session: bring it forward and report true.
@@ -82,7 +126,7 @@ pub fn status_text(bypass: bool) -> &'static str {
     }
 }
 
-fn set_bypass(bypass: bool) {
+pub fn set_bypass(bypass: bool) {
     if let Ok(link) = Link::open() {
         link.set_bypass(bypass);
     }
@@ -190,42 +234,6 @@ impl Tray {
             let _ = mic::request_attach();
         }
     }
-
-    fn menu(&mut self) {
-        let bypass = self.bypass();
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let state = HSTRING::from(status_text(bypass));
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &state);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Открыть EliteMic"));
-            let _ = AppendMenuW(menu, MF_STRING | if bypass { MF_UNCHECKED } else { MF_CHECKED }, SWITCH, w!("Убирать голоса вокруг"));
-            let _ = AppendMenuW(menu, MF_STRING, RESET, w!("Запомнить голос заново"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Убрать из трея"));
-            let mut at = POINT::default();
-            let _ = GetCursorPos(&mut at);
-            let _ = SetForegroundWindow(self.hwnd);
-            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, at.x, at.y, None, self.hwnd, None);
-            let _ = DestroyMenu(menu);
-            match chosen.0 as usize {
-                OPEN => spawn_self(&[]),
-                SWITCH => {
-                    set_bypass(!bypass);
-                    self.refresh(false);
-                }
-                RESET => {
-                    if let Some(link) = &self.link {
-                        link.request_reset();
-                    }
-                }
-                QUIT => {
-                    let _ = DestroyWindow(self.hwnd);
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -233,11 +241,7 @@ extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM
     match message {
         NOTIFY => match lparam.0 as u32 {
             WM_LBUTTONUP => spawn_self(&[]),
-            WM_RBUTTONUP => {
-                if let Some(t) = tray() {
-                    t.menu();
-                }
-            }
+            WM_RBUTTONUP => open_menu(),
             _ => {}
         },
         WM_TIMER => {

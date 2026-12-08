@@ -7,7 +7,6 @@ mod demo;
 mod fonts;
 #[cfg(target_os = "linux")]
 mod instance;
-#[cfg(target_os = "linux")]
 mod menu;
 mod meter;
 #[cfg(target_os = "linux")]
@@ -73,7 +72,6 @@ fn options() -> app::Options {
 }
 
 fn main() -> eframe::Result {
-    #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--menu") {
         let at: Vec<f32> = std::env::args().skip(2).filter_map(|v| v.parse().ok()).collect();
         let anchor = eframe::egui::pos2(at.first().copied().unwrap_or(0.0), at.get(1).copied().unwrap_or(0.0));

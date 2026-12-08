@@ -5,10 +5,13 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, vec2, Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Stroke, Ui, ViewportBuilder, ViewportCommand, X11WindowType};
+#[cfg(target_os = "linux")]
+use eframe::egui::X11WindowType;
+use eframe::egui::{self, vec2, Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Stroke, Ui, ViewportBuilder, ViewportCommand};
 use elitemic_host::link::Link;
 use elitemic_host::settings::Settings;
 
+#[cfg(target_os = "linux")]
 use crate::instance::{self, Role};
 use crate::theme::{bold, Theme};
 use crate::tray;
@@ -20,18 +23,26 @@ pub const WIDTH: f32 = 260.0;
 const OUTSET: f32 = 6.0;
 
 pub fn viewport(x: f32, y: f32) -> ViewportBuilder {
-    ViewportBuilder::default()
-        .with_title("EliteMic")
+    let builder = ViewportBuilder::default()
+        .with_title(MENU_TITLE)
         .with_app_id("elitemic-menu")
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
         .with_taskbar(false)
         .with_always_on_top()
-        .with_window_type(X11WindowType::PopupMenu)
         .with_inner_size([WIDTH, 170.0])
-        .with_position([x, y])
+        .with_position([x, y]);
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_window_type(X11WindowType::PopupMenu);
+    builder
 }
+
+#[cfg(target_os = "linux")]
+const MENU_TITLE: &str = "EliteMic";
+/// The tray finds the open menu by this title to close it on a second right click.
+#[cfg(windows)]
+const MENU_TITLE: &str = tray::MENU_TITLE;
 
 pub struct Menu {
     theme: Rc<Theme>,
@@ -47,14 +58,21 @@ impl Menu {
         fonts::install(&cc.egui_ctx);
         let settings = Settings::load();
         let theme = Rc::new(app::make_theme(&cc.egui_ctx, app::palette_for(settings.theme)));
-        let ctx = cc.egui_ctx.clone();
-        let claimed = instance::claim(Role::Menu, move |message| {
-            if message == "close" {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                ctx.request_repaint();
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = cc.egui_ctx.clone();
+            let claimed = instance::claim(Role::Menu, move |message| {
+                if message == "close" {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+            });
+            if claimed.is_none() {
+                std::process::exit(0);
             }
-        });
-        if claimed.is_none() {
+        }
+        #[cfg(windows)]
+        if !tray::claim_menu() {
             std::process::exit(0);
         }
         let bypass = Link::open().map_or(settings.bypass, |l| l.bypass());
