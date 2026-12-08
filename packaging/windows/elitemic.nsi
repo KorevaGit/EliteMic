@@ -1,4 +1,4 @@
-; EliteMic installer for Windows 10/11 x64. Built by scripts/build-windows.sh:
+﻿; EliteMic installer for Windows 10/11 x64. Built by scripts/build-windows.sh:
 ;   makensis -DVERSION=0.1.0 -DBIN=<dir with the binaries> -DOUT=<setup.exe> elitemic.nsi
 Unicode true
 !include "MUI2.nsh"

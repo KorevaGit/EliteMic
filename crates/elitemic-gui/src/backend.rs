@@ -85,6 +85,7 @@ fn start(source: Option<&str>, _params: Params, _default: bool) -> Result<()> {
     if status.is_filtered(&target) {
         return mic::set_default_microphone(&target);
     }
+    unsupported(&target)?;
     if mic::request_attach().is_ok() {
         anyhow::bail!("EliteMic подключается к этому микрофону — подождите минуту. Если идёт звонок или запись, подключится после них");
     }
@@ -92,9 +93,24 @@ fn start(source: Option<&str>, _params: Params, _default: bool) -> Result<()> {
     mic::set_default_microphone(&target)
 }
 
+/// A microphone EliteMic cannot go on (Waves effects, Windows 10 with the driver's effects...).
+#[cfg(windows)]
+fn unsupported(id: &str) -> Result<()> {
+    match mic::blocker(id) {
+        Some(reason) => anyhow::bail!("EliteMic не может работать с этим микрофоном: {reason}"),
+        None => Ok(()),
+    }
+}
+
 #[cfg(windows)]
 fn make_default() -> Result<()> {
-    let master = mic::status()?.master.ok_or_else(|| anyhow::anyhow!("EliteMic не подключён к микрофону"))?;
+    let status = mic::status()?;
+    if status.master.is_none() {
+        if let Some(id) = &status.default_source {
+            unsupported(id)?;
+        }
+    }
+    let master = status.master.ok_or_else(|| anyhow::anyhow!("EliteMic не подключён ни к одному микрофону. Подключите USB-гарнитуру"))?;
     mic::set_default_microphone(&master)
 }
 

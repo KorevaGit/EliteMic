@@ -91,6 +91,7 @@ Product context: `PRODUCT.md`. UI language: Russian only.
   `dist/EliteMic-<ver>-setup.exe`. `python3 scripts/pe-info.py <exe|dll>` lists imports/exports
   (the APO must export only DllGetClassObject/DllCanUnloadNow).
 - Windows CLI (run elevated for on/off): `elitemic sources|status|on [--source ID] [--mode lfx|sfx]|off [--unregister]|default|reset|monitor`.
+- Drive E: drops out under heavy writes; the working copy is `C:\projects\EliteMic`.
 - `scripts/make-test-audio.sh` regenerates `testdata/` (macOS only: `say` + sox).
 
 ## Verified (container, synthetic mix)
@@ -148,8 +149,10 @@ and an updater tick against the live channel work. Not yet tested: Dell with Wav
 - Disk on the dev Mac is nearly full: delete `target/debug` and `target/*/release/deps` after builds.
 - Windows: zig ignores rustc's .def file, so `crates/elitemic-apo/exports.def` is passed by build.rs.
 - Windows, coexisting with EliteSIP and vendor effects (Dell Waves MaxxAudio crashed audiodg on EliteSIP seats):
-  `elitemic on` refuses a microphone whose touched FX slots (including composite `,13/,14/,15`) hold a non-Microsoft
-  APO (`apo_plan::foreign_effects`; only `WMALFXGFXDSP.dll`/`MsApoFxProxy.dll` in System32 count as Windows' own),
+  a microphone whose touched FX slots hold a non-Microsoft APO (`apo_plan::foreign_effects`; only `WMALFXGFXDSP.dll`/
+  `MsApoFxProxy.dll` in System32 count as Windows' own, e.g. Realtek on a 3.5 mm headset) keeps those effects: EliteMic is
+  chained after them (`apo_plan::chain_ops`: last in the EFX composite `,15`, Windows 11 only; legacy drivers: the free
+  LFX/GFX slot). Waves MaxxAudio is still refused (`win::plan`); `win::blocker` gives the reason to the window,
   refuses to restart Windows audio while another process records (`recording_processes`, e.g. a call), and the
   default-device switch leaves the communications role alone (EliteSIP's).
 - Windows APO is created aggregated by audiodg (outer IUnknown in CreateInstance, like Equalizer APO);

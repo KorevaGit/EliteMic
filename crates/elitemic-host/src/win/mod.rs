@@ -99,7 +99,7 @@ fn installs() -> Vec<Install> {
         .into_iter()
         .filter_map(|guid| {
             let fx = Key::open(&fx_path(&guid), Access::Read).ok().flatten()?;
-            let slot = apo_plan::installed_slot(|name| fx.get_string(name))?;
+            let slot = apo_plan::installed_slot(|name| values(&fx, name))?;
             Some(Install { guid, slot })
         })
         .collect()
@@ -203,21 +203,54 @@ fn effect_info(clsid: &str) -> (Option<String>, Option<String>) {
     (dll, name)
 }
 
+fn values(fx: &Key, name: &str) -> Vec<String> {
+    fx.get(name).ok().flatten().map(|v| parse_multi(&v)).unwrap_or_default()
+}
+
+/// Composite effect lists need Windows 11 (build 22000+).
+fn has_composite_fx() -> bool {
+    Key::open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", Access::Read)
+        .ok()
+        .flatten()
+        .and_then(|k| k.get_string("CurrentBuildNumber"))
+        .and_then(|b| b.trim().parse::<u32>().ok())
+        .is_some_and(|b| b >= 22000)
+}
+
+/// What to write on an endpoint: EliteMic in place of Windows' own effects, or after the
+/// driver's (Realtek...). Waves MaxxAudio crashed audiodg on EliteSIP seats, so it is left alone.
+fn plan(fx: &Key, mode: Mode) -> Result<Vec<Op>> {
+    let ops = apo_plan::install_ops(mode, |name| fx.get(name).ok().flatten().is_some());
+    let foreign = apo_plan::foreign_effects(&ops, |name| values(fx, name), |c| effect_info(c).0);
+    if foreign.is_empty() {
+        return Ok(ops);
+    }
+    let names: Vec<String> = foreign.iter().map(|f| effect_info(&f.clsid).1.unwrap_or_else(|| f.clsid.clone())).collect();
+    let waves = foreign.iter().zip(&names).any(|(f, n)| {
+        let text = format!("{} {n}", f.dll.as_deref().unwrap_or_default()).to_ascii_lowercase();
+        text.contains("maxxaudio") || text.contains("waves")
+    });
+    if waves {
+        bail!("the microphone has Waves MaxxAudio effects ({}); EliteMic stays off them (audiodg crashed with both)", names.join(", "));
+    }
+    let chained = apo_plan::chain_ops(|name| values(fx, name)).ok_or_else(|| anyhow!("the driver's effects ({}) take every slot", names.join(", ")))?;
+    let composite = chained.iter().any(|op| matches!(op, Op::SetMultiString(n, _) if apo_plan::COMPOSITES.contains(n)));
+    if composite && !has_composite_fx() {
+        bail!("the microphone has the driver's own effects ({}); adding EliteMic next to them needs Windows 11", names.join(", "));
+    }
+    Ok(chained)
+}
+
+/// Why EliteMic cannot go on the microphone `id`, if it cannot (read-only, no admin rights).
+pub fn blocker(id: &str) -> Option<String> {
+    let fx = Key::open(&fx_path(endpoint_guid(id)), Access::Read).ok().flatten()?;
+    plan(&fx, Mode::Lfx).err().map(|e| format!("{e:#}"))
+}
+
 fn install(guid: &str, mode: Mode) -> Result<()> {
     let backup_path = format!(r"{BACKUP}\{guid}");
     let fx = Key::create(&fx_path(guid), true).with_context(|| format!("open {}", fx_path(guid)))?;
-    let ops = apo_plan::install_ops(mode, |name| fx.get(name).ok().flatten().is_some());
-    let foreign = apo_plan::foreign_effects(&ops, |name| fx.get(name).ok().flatten().map(|v| parse_multi(&v)).unwrap_or_default(), |c| effect_info(c).0);
-    if !foreign.is_empty() {
-        let list: Vec<String> = foreign
-            .iter()
-            .map(|f| {
-                let name = effect_info(&f.clsid).1.unwrap_or_else(|| f.clsid.clone());
-                format!("{name} ({})", f.dll.as_deref().unwrap_or("dll unknown"))
-            })
-            .collect();
-        bail!("the microphone already has the driver's own effects: {}. EliteMic does not replace them; use another microphone (a USB headset) or remove those effects first", list.join(", "));
-    }
+    let ops = plan(&fx, mode)?;
     if Key::open(&backup_path, Access::Read)?.is_none() {
         let backup = Key::create(&backup_path, false)?;
         let mut absent = Vec::new();
@@ -232,7 +265,7 @@ fn install(guid: &str, mode: Mode) -> Result<()> {
     for op in ops {
         match op {
             Op::SetString(name, value) => fx.set(name, &Value::string(&value))?,
-            Op::SetMultiString(name, value) => fx.set(name, &Value::multi_string(&value))?,
+            Op::SetMultiString(name, list) => fx.set(name, &multi_strings(&list.iter().map(String::as_str).collect::<Vec<_>>()))?,
             Op::Delete(name) => fx.delete(name)?,
         }
     }
@@ -248,7 +281,7 @@ fn restore(guid: &str) -> Result<bool> {
         return Ok(false);
     }
     let fx = Key::create(&fx_path(guid), true)?;
-    let ours = apo_plan::installed_slot(|name| fx.get_string(name)).is_some();
+    let ours = apo_plan::installed_slot(|name| values(&fx, name)).is_some();
     match &backup {
         Some(backup) => {
             let absent = backup.get(ABSENT)?.map(|v| parse_multi(&v)).unwrap_or_default();
@@ -264,6 +297,13 @@ fn restore(guid: &str) -> Result<bool> {
             for slot in apo_plan::SLOTS {
                 if fx.get_string(slot).is_some_and(|v| apo_plan::is_ours(&v)) {
                     fx.delete(slot)?;
+                }
+            }
+            for slot in apo_plan::COMPOSITES {
+                let list = values(&fx, slot);
+                if list.iter().any(|v| apo_plan::is_ours(v)) {
+                    let rest: Vec<&str> = list.iter().map(String::as_str).filter(|v| !apo_plan::is_ours(v)).collect();
+                    if rest.is_empty() { fx.delete(slot)? } else { fx.set(slot, &multi_strings(&rest))? }
                 }
             }
         }
@@ -362,7 +402,7 @@ pub fn on_all(dll: Option<&Path>, mode: Mode, restart: bool, reload: bool) -> Re
     for mic in devices::microphones()? {
         let guid = endpoint_guid(&mic.id);
         let fx = Key::open(&fx_path(guid), Access::Read)?;
-        if fx.is_some_and(|fx| apo_plan::installed_slot(|name| fx.get_string(name)).is_some()) {
+        if fx.is_some_and(|fx| apo_plan::installed_slot(|name| values(&fx, name)).is_some()) {
             continue;
         }
         match install(guid, mode) {

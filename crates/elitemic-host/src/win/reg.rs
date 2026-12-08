@@ -42,12 +42,6 @@ impl Value {
         Self { kind: REG_SZ.0, data: wide_bytes(s) }
     }
 
-    pub fn multi_string(s: &str) -> Self {
-        let mut data = wide_bytes(s);
-        data.extend([0, 0]);
-        Self { kind: REG_MULTI_SZ.0, data }
-    }
-
     pub fn dword(v: u32) -> Self {
         Self { kind: REG_DWORD.0, data: v.to_le_bytes().to_vec() }
     }
