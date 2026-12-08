@@ -25,7 +25,7 @@ use std::sync::Arc;
 use eframe::egui::{IconData, ViewportBuilder};
 
 fn options() -> app::Options {
-    let mut options = app::Options { demo: None, screenshot: None, after: 3.0, tuning: false, palette: None };
+    let mut options = app::Options { demo: None, screenshot: None, after: 3.0, tuning: false, palette: None, replace: false };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -33,6 +33,7 @@ fn options() -> app::Options {
             "--screenshot" => options.screenshot = args.next().map(PathBuf::from),
             "--after" => options.after = args.next().and_then(|v| v.parse().ok()).unwrap_or(3.0),
             "--tuning" => options.tuning = true,
+            "--replace" => options.replace = true,
             #[cfg(target_os = "linux")]
             elitemic_host::autostart::TRAY_ARG => {
                 tray::run(args.any(|a| a == "--no-mic"));
@@ -72,6 +73,8 @@ fn options() -> app::Options {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    tray::remember_exe();
     if std::env::args().nth(1).as_deref() == Some("--menu") {
         let at: Vec<f32> = std::env::args().skip(2).filter_map(|v| v.parse().ok()).collect();
         let anchor = eframe::egui::pos2(at.first().copied().unwrap_or(0.0), at.get(1).copied().unwrap_or(0.0));
@@ -85,7 +88,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     #[cfg(windows)]
-    if options.demo.is_none() && options.screenshot.is_none() && tray::show_existing_window() {
+    if options.demo.is_none() && options.screenshot.is_none() && tray::show_existing_window(options.replace) {
         return Ok(());
     }
     let icon = IconData { rgba: brand::icon_rgba(64), width: 64, height: 64 };

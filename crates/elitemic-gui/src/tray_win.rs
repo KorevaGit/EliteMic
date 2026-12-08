@@ -97,9 +97,17 @@ fn open_menu() {
 }
 
 /// The window is already open in this session: bring it forward and report true.
-pub fn show_existing_window() -> bool {
-    if claim(r"Local\EliteMic.Window") {
-        return false;
+pub fn show_existing_window(replacing: bool) -> bool {
+    // After an update the old window starts us and closes: wait for its lock instead of showing it.
+    let deadline = Instant::now() + Duration::from_secs(if replacing { 10 } else { 0 });
+    loop {
+        if claim(r"Local\EliteMic.Window") {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(WINDOW_TITLE)) } {
         unsafe {
@@ -120,9 +128,38 @@ fn installed_exe() -> Option<PathBuf> {
     })
 }
 
-/// This process runs the renamed old exe: an update has been installed.
-fn replaced() -> bool {
-    env::current_exe().is_ok_and(|exe| exe.to_string_lossy().ends_with(".old"))
+/// The window runs an old copy: start the installed version in its place (the caller closes).
+pub fn relaunch_window() {
+    spawn_self(&["--replace"]);
+}
+
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+fn stamp() -> Stamp {
+    let meta = std::fs::metadata(installed_exe()?).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+static STARTED_AS: std::sync::OnceLock<Stamp> = std::sync::OnceLock::new();
+static SEEN: std::sync::Mutex<Stamp> = std::sync::Mutex::new(None);
+
+/// Call at startup: the installed exe as it was when this process started.
+pub fn remember_exe() {
+    STARTED_AS.get_or_init(stamp);
+}
+
+/// An update has been installed underneath this process. Windows keeps reporting the original
+/// path after the installer renames the running exe to .old, so the file there is compared with
+/// the one we started from, and only once it stayed the same on two checks (fully written).
+pub fn replaced() -> bool {
+    if env::current_exe().is_ok_and(|exe| exe.to_string_lossy().ends_with(".old")) {
+        return true;
+    }
+    let (Some(Some(started)), Some(now)) = (STARTED_AS.get(), stamp()) else { return false };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let stable = *seen == Some(now);
+    *seen = Some(now);
+    now != *started && stable
 }
 
 fn spawn_self(args: &[&str]) {

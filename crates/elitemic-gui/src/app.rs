@@ -24,6 +24,8 @@ pub struct Options {
     pub after: f32,
     pub tuning: bool,
     pub palette: Option<Palette>,
+    /// Started by an old window after an update: take over from it.
+    pub replace: bool,
 }
 
 /// What differs between the platforms: on Linux the window creates the virtual microphone
@@ -83,6 +85,8 @@ pub struct App {
     update_asked: Option<std::time::SystemTime>,
     update_status: Option<String>,
     update_polled: Instant,
+    #[cfg(windows)]
+    replaced_checked: Instant,
     /// The height last asked of the window.
     sized: Option<f32>,
 }
@@ -186,6 +190,8 @@ impl App {
             update_asked: None,
             update_status: None,
             update_polled: Instant::now() - REFRESH,
+            #[cfg(windows)]
+            replaced_checked: Instant::now(),
             sized: None,
             autostart,
             tuning: options.tuning,
@@ -595,6 +601,16 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // An update renamed our exe to .old and installed the new one: hand over to it.
+        #[cfg(windows)]
+        if self.options.demo.is_none() && self.replaced_checked.elapsed() >= REFRESH {
+            self.replaced_checked = Instant::now();
+            if crate::tray::replaced() {
+                crate::tray::relaunch_window();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
         self.poll();
         let t = self.theme.clone().expect("theme");
         let p = t.p;
@@ -653,7 +669,7 @@ mod tests {
     fn long_microphone_name_keeps_device_row_aligned_and_inside_window_margins() {
         let ctx = egui::Context::default();
         let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/classroom_n20.wav");
-        let options = Options { demo: Some(demo), screenshot: None, after: 0.0, tuning: false, palette: Some(DARK) };
+        let options = Options { demo: Some(demo), screenshot: None, after: 0.0, tuning: false, palette: Some(DARK), replace: false };
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options);
         let theme = app.theme.clone().unwrap();
         let mut status = crate::demo::status();
