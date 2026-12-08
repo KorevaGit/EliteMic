@@ -117,10 +117,10 @@ mod tests {
 
     #[test]
     fn accepts_a_signed_manifest() {
-        let url = "https://update.elitesip.vip:8081/releases/elitemic/linux/EliteMic-0.2.0.deb";
+        let url = &format!("https://update.elitesip.vip:8081/{}", package_key("0.2.0"));
         let m = verified(sign(&payload("0.2.0", url)).as_bytes(), &key(1).verifying_key()).unwrap();
         assert_eq!(m.version, [0, 2, 0]);
-        assert!(m.is_served_from(CHANNEL));
+        assert!(m.is_served_from(&format!("https://update.elitesip.vip:8081/{}", elitemic_host::update::manifest_key())));
     }
 
     fn sign(payload: &[u8]) -> String {

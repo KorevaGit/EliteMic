@@ -952,6 +952,7 @@ dependencies = [
  "elitemic-host",
  "hound",
  "libc",
+ "windows",
  "zbus",
 ]
 

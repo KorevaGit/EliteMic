@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use elitemic_dsp::{DeviceProcessor, Params, Processor};
+use elitemic_host::calls::{self, Calls};
 use elitemic_host::link::{Feed, Link};
 use windows::core::{implement, Interface, Ref, Result, BOOL, GUID, HRESULT, IUnknown};
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_POINTER, HANDLE, S_FALSE};
@@ -19,15 +20,42 @@ const CLSID: GUID = GUID::from_u128(0x2734462c_ebcf_4273_98ed_d9cf13a0a02d);
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 /// How long a learned voice survives with no stream open (recording paused).
 const REMEMBER_FOR: Duration = Duration::from_secs(20 * 60);
+/// AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS / _RAW (ksmedia.h): a softphone's stream. EliteSIP
+/// runs its own noise suppressor there; the gate on top of it cut syllables in calls.
+const MODE_COMMUNICATIONS: GUID = GUID::from_u128(0x98951333_b9cd_48b1_a0a3_ff40682d73f7);
+const MODE_RAW: GUID = GUID::from_u128(0x9e90ea20_b493_4fd1_a1a8_7e1361a956cf);
+
+/// `APOInitSystemEffects2` with the interface pointers as raw pointers: only the mode is read.
+#[repr(C)]
+struct InitSystemEffects2 {
+    base: APOInitBaseStruct,
+    endpoint_properties: *mut c_void,
+    system_effects_properties: *mut c_void,
+    reserved: *mut c_void,
+    device_collection: *mut c_void,
+    software_io_device: u32,
+    software_io_connector: u32,
+    mode: GUID,
+    discovery_only: BOOL,
+}
+// audioenginebaseapo.h layout on x64: AudioProcessingMode at 64, 88 bytes in all.
+const _: () = assert!(std::mem::offset_of!(InitSystemEffects2, mode) == 64 && size_of::<InitSystemEffects2>() == 88);
 
 struct Running {
     device: DeviceProcessor,
+    /// The user's switch from the window.
     bypass: bool,
+    /// EliteSIP's call signal, last seen value.
+    in_call: bool,
 }
 
 #[derive(Default)]
 struct State {
     feed: Option<Feed>,
+    calls: Option<Calls>,
+    /// Between LockForProcess and UnlockForProcess.
+    locked: bool,
+    /// The filter; none while locked on a format it cannot process (audio passes through).
     running: Option<Running>,
 }
 
@@ -41,13 +69,18 @@ impl State {
             }
             if let Some(bypass) = commands.bypass {
                 running.bypass = bypass;
-                running.device.processor.set_bypass(bypass);
+                running.device.processor.set_bypass(bypass || running.in_call);
             }
             if commands.reset {
                 running.device.processor.forget_speaker();
             }
         }
-        let (feed, bypass) = (&self.feed, running.bypass);
+        let in_call = self.calls.as_ref().is_some_and(|c| c.active_at(calls::now_ms()));
+        if in_call != running.in_call {
+            running.in_call = in_call;
+            running.device.processor.set_bypass(running.bypass || in_call);
+        }
+        let (feed, bypass) = (&self.feed, running.bypass || in_call);
         running.device.process(buffer, |info| {
             if let Some(feed) = feed {
                 feed.publish(info, bypass);
@@ -61,8 +94,12 @@ struct Apo {
     state: Mutex<State>,
     /// Channel count of the locked format, readable without the lock.
     channels: AtomicU32,
+    /// Bytes per frame of the locked format, for copying any format through.
+    frame_bytes: AtomicU32,
     /// Set after a panic: from then on the audio passes through untouched.
     broken: AtomicBool,
+    /// A communications (softphone) stream: never filtered, does not drive the meter.
+    passthrough: AtomicBool,
 }
 
 fn format_of(media: &IAudioMediaType) -> Result<UNCOMPRESSEDAUDIOFORMAT> {
@@ -80,20 +117,28 @@ fn usable(f: &UNCOMPRESSEDAUDIOFORMAT) -> bool {
     f.guidFormatType == IEEE_FLOAT && f.dwBytesPerSampleContainer == 4 && (1..=32).contains(&f.dwSamplesPerFrame) && (8000.0..=384_000.0).contains(&f.fFramesPerSecond)
 }
 
-/// In-place filter: the format on the other side must be identical.
+/// In-place filter: the format on the other side must be identical. Formats the filter cannot
+/// process are still accepted and passed through untouched: a refusal leaves the engine
+/// without a capture graph, and every application reports the microphone as busy.
 fn check_format(opposite: Ref<IAudioMediaType>, requested: Ref<IAudioMediaType>, side: &str) -> Result<IAudioMediaType> {
     let media = requested.ok()?;
     let format = format_of(media)?;
     let matches = match opposite.as_ref() {
         Some(other) => {
             let other = format_of(other)?;
-            other.dwSamplesPerFrame == format.dwSamplesPerFrame && other.fFramesPerSecond == format.fFramesPerSecond && other.guidFormatType == format.guidFormatType
+            other.dwSamplesPerFrame == format.dwSamplesPerFrame
+                && other.fFramesPerSecond == format.fFramesPerSecond
+                && other.guidFormatType == format.guidFormatType
+                && other.dwBytesPerSampleContainer == format.dwBytesPerSampleContainer
         }
         None => true,
     };
-    if !usable(&format) || !matches {
+    if !matches || format.dwSamplesPerFrame == 0 || format.dwBytesPerSampleContainer == 0 {
         log(format_args!("{side} format rejected: {}", describe(&format)));
         return Err(APOERR_FORMAT_NOT_SUPPORTED.into());
+    }
+    if !usable(&format) {
+        log(format_args!("{side} format {} accepted, passed through unfiltered", describe(&format)));
     }
     Ok(media.clone())
 }
@@ -150,7 +195,10 @@ impl IAudioProcessingObject_Impl for Apo_Impl {
             return Err(E_INVALIDARG.into());
         }
         let base = unsafe { ptr::read_unaligned(data as *const APOInitBaseStruct) };
-        log(format_args!("Initialize {size} bytes, clsid {:?}", base.clsid));
+        let mode = ((size as usize) >= size_of::<InitSystemEffects2>()).then(|| unsafe { ptr::read_unaligned(data as *const InitSystemEffects2) }.mode);
+        let passthrough = mode.is_some_and(|m| m == MODE_COMMUNICATIONS || m == MODE_RAW);
+        self.passthrough.store(passthrough, Relaxed);
+        log(format_args!("Initialize {size} bytes, clsid {:?}, mode {mode:?}{}", base.clsid, if passthrough { ", communications: pass-through" } else { "" }));
         Ok(())
     }
 
@@ -177,15 +225,25 @@ impl IAudioProcessingObjectConfiguration_Impl for Apo_Impl {
         }
         let (input, output) = unsafe { (&**input, &**output) };
         let format = format_of(input.pFormat.as_ref().ok_or(E_POINTER)?)?;
-        if !usable(&format) {
+        if format.dwSamplesPerFrame == 0 || format.dwBytesPerSampleContainer == 0 {
             log(format_args!("LockForProcess format rejected: {}", describe(&format)));
             return Err(APOERR_FORMAT_NOT_SUPPORTED.into());
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.running.is_some() {
+        if state.locked {
             return Err(APOERR_APO_LOCKED.into());
         }
-        if state.feed.is_none() {
+        self.frame_bytes.store(format.dwSamplesPerFrame * format.dwBytesPerSampleContainer, Relaxed);
+        if !usable(&format) {
+            log(format_args!("LockForProcess {}: not processed, passed through", describe(&format)));
+            self.channels.store(format.dwSamplesPerFrame, Relaxed);
+            state.locked = true;
+            return Ok(());
+        }
+        if state.calls.is_none() {
+            state.calls = Calls::open().map_err(|e| log(format_args!("calls: {e}"))).ok();
+        }
+        if state.feed.is_none() && !self.passthrough.load(Relaxed) {
             state.feed = Link::open().map_err(|e| log(format_args!("link: {e}"))).ok().map(Feed::new);
         }
         let link = state.feed.as_ref().map(Feed::link);
@@ -200,7 +258,8 @@ impl IAudioProcessingObjectConfiguration_Impl for Apo_Impl {
         let device = DeviceProcessor::new(processor, format.fFramesPerSecond.round() as u32, format.dwSamplesPerFrame as usize, frames);
         log(format_args!("LockForProcess {}, {frames} frames, link {}", describe(&format), if link.is_some() { "ok" } else { "missing" }));
         self.channels.store(format.dwSamplesPerFrame, Relaxed);
-        state.running = Some(Running { device, bypass });
+        state.running = Some(Running { device, bypass, in_call: false });
+        state.locked = true;
         if let Some(feed) = &state.feed {
             feed.activated();
         }
@@ -209,10 +268,13 @@ impl IAudioProcessingObjectConfiguration_Impl for Apo_Impl {
 
     fn UnlockForProcess(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.running.take().is_none() {
+        if !state.locked {
             return Err(APOERR_ALREADY_UNLOCKED.into());
         }
+        state.locked = false;
+        state.running = None;
         self.channels.store(0, Relaxed);
+        self.frame_bytes.store(0, Relaxed);
         log("UnlockForProcess");
         Ok(())
     }
@@ -225,27 +287,31 @@ impl IAudioProcessingObjectRT_Impl for Apo_Impl {
         }
         let (input, output) = unsafe { (&**input, &mut **output) };
         let channels = self.channels.load(Relaxed) as usize;
+        let frame_bytes = self.frame_bytes.load(Relaxed) as usize;
         let frames = input.u32ValidFrameCount as usize;
-        let (src, dst) = (input.pBuffer as *const f32, output.pBuffer as *mut f32);
-        if channels == 0 || src.is_null() || dst.is_null() {
+        let (src, dst) = (input.pBuffer as *const u8, output.pBuffer as *mut u8);
+        if channels == 0 || frame_bytes == 0 || src.is_null() || dst.is_null() {
             return;
         }
-        let len = frames * channels;
         unsafe {
             if input.u32BufferFlags == BUFFER_SILENT {
-                ptr::write_bytes(dst, 0, len);
+                ptr::write_bytes(dst, 0, frames * frame_bytes);
             } else if !std::ptr::eq(src, dst) {
-                ptr::copy_nonoverlapping(src, dst, len);
+                ptr::copy_nonoverlapping(src, dst, frames * frame_bytes);
             }
         }
         output.u32ValidFrameCount = input.u32ValidFrameCount;
         output.u32BufferFlags = BUFFER_VALID;
-        if self.broken.load(Relaxed) {
+        if self.broken.load(Relaxed) || self.passthrough.load(Relaxed) {
             return;
         }
         // Never contended in practice: the engine does not configure a stream while it runs.
         let Ok(mut state) = self.state.try_lock() else { return };
-        let buffer = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        // Only a float format gets a running filter (see LockForProcess).
+        if state.running.is_none() {
+            return;
+        }
+        let buffer = unsafe { std::slice::from_raw_parts_mut(dst as *mut f32, frames * channels) };
         if catch_unwind(AssertUnwindSafe(|| state.process(buffer))).is_err() {
             self.broken.store(true, Relaxed);
             log("panic in APOProcess, passing audio through from now on");
@@ -285,11 +351,21 @@ impl IClassFactory_Impl for Factory_Impl {
             return Err(E_POINTER.into());
         }
         unsafe { *object = ptr::null_mut() };
-        if !outer.is_null() {
-            return Err(CLASS_E_NOAGGREGATION.into());
+        log(format_args!("CreateInstance {:?}{}", unsafe { *iid }, if outer.is_null() { "" } else { ", aggregated" }));
+        let apo: IUnknown = Apo { state: Mutex::new(State::default()), channels: AtomicU32::new(0), frame_bytes: AtomicU32::new(0), broken: AtomicBool::new(false), passthrough: AtomicBool::new(false) }.into();
+        // The audio engine aggregates its APOs; COM then only allows asking for IUnknown.
+        if let Some(outer) = outer.as_ref() {
+            if unsafe { *iid } != IUnknown::IID {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            unsafe { *object = crate::aggregate::wrap(apo, outer.as_raw())? };
+            return Ok(());
         }
-        let apo: IUnknown = Apo { state: Mutex::new(State::default()), channels: AtomicU32::new(0), broken: AtomicBool::new(false) }.into();
-        unsafe { apo.query(iid, object) }.ok()
+        let result = unsafe { apo.query(iid, object) };
+        if result.is_err() {
+            log(format_args!("CreateInstance: no interface {:?} ({result:?})", unsafe { *iid }));
+        }
+        result.ok()
     }
 
     fn LockServer(&self, _lock: BOOL) -> Result<()> {
@@ -308,6 +384,7 @@ pub unsafe extern "system" fn DllGetClassObject(clsid: *const GUID, iid: *const 
     if unsafe { *clsid } != CLSID {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
+    log(format_args!("DllGetClassObject {:?}", unsafe { *iid }));
     let factory: IClassFactory = Factory.into();
     unsafe { factory.query(iid, object) }
 }

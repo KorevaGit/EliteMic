@@ -72,6 +72,46 @@ pub fn microphones() -> Result<Vec<Endpoint>> {
     Ok(out)
 }
 
+fn process_name(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) };
+    let _ = unsafe { CloseHandle(process) };
+    ok.ok()?;
+    let path = String::from_utf16_lossy(&buffer[..len as usize]);
+    Some(path.rsplit('\\').next().unwrap_or(&path).to_string())
+}
+
+/// Programs other than EliteMic that record from any microphone right now (an EliteSIP call,
+/// the trainer). Restarting the audio services would cut them off.
+pub fn recording_processes() -> Vec<String> {
+    use windows::core::Interface;
+    let _com = Com::init();
+    let mut names = Vec::new();
+    let Ok(devices) = enumerator().and_then(|e| Ok(unsafe { e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }?)) else { return names };
+    for i in 0..unsafe { devices.GetCount() }.unwrap_or(0) {
+        let Ok(device) = (unsafe { devices.Item(i) }) else { continue };
+        let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else { continue };
+        let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else { continue };
+        for j in 0..unsafe { sessions.GetCount() }.unwrap_or(0) {
+            let Ok(control) = (unsafe { sessions.GetSession(j) }) else { continue };
+            if unsafe { control.GetState() }.ok() != Some(AudioSessionStateActive) {
+                continue;
+            }
+            let Some(pid) = control.cast::<IAudioSessionControl2>().ok().and_then(|c| unsafe { c.GetProcessId() }.ok()).filter(|p| *p != 0) else { continue };
+            let name = process_name(pid).unwrap_or_else(|| format!("pid {pid}"));
+            if !name.to_ascii_lowercase().starts_with("elitemic") && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 /// The capture endpoint applications get by default (console role), if any.
 pub fn default_microphone() -> Option<String> {
     let _com = Com::init();
@@ -85,7 +125,7 @@ pub fn default_microphone() -> Option<String> {
 mod policy {
     use anyhow::{Context, Result};
     use windows::core::{interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, HSTRING, PCWSTR};
-    use windows::Win32::Media::Audio::{eCommunications, eConsole, eMultimedia, ERole};
+    use windows::Win32::Media::Audio::{eConsole, eMultimedia, ERole};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
     use super::Com;
@@ -107,12 +147,14 @@ mod policy {
 
     const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
-    /// Makes `id` the default microphone for every role, so the trainer records it.
+    /// Makes `id` the default microphone for the console and multimedia roles, so the trainer
+    /// records it. The communications role stays as it is: it belongs to EliteSIP and other
+    /// softphones, which choose their own headset.
     pub fn set_default_microphone(id: &str) -> Result<()> {
         let _com = Com::init();
         let policy: IPolicyConfig = unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }.context("PolicyConfigClient")?;
         let id = HSTRING::from(id);
-        for role in [eConsole, eMultimedia, eCommunications] {
+        for role in [eConsole, eMultimedia] {
             unsafe { policy.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role) }.ok().context("SetDefaultEndpoint")?;
         }
         Ok(())

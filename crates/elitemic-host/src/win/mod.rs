@@ -14,7 +14,7 @@ use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
 
-pub use devices::{default_microphone, endpoint_guid, set_default_microphone, Recorder};
+pub use devices::{default_microphone, endpoint_guid, recording_processes, set_default_microphone, Recorder};
 pub use system::{is_elevated, restart_audio};
 
 use crate::apo_plan::{self, Mode, Op, APO_CLSID, TOUCHED};
@@ -27,6 +27,12 @@ pub const APO_DLL: &str = "elitemic_apo.dll";
 const CAPTURE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
 const BACKUP: &str = r"SOFTWARE\EliteMic\Backup";
 const ABSENT: &str = "EliteMic.Absent";
+/// `HKLM\SOFTWARE\EliteMic`, value `PendingRestart`: effects were written while somebody
+/// recorded, so Windows audio still has to be restarted to load them.
+const STATE: &str = r"SOFTWARE\EliteMic";
+const PENDING_RESTART: &str = "PendingRestart";
+/// Scheduled task (SYSTEM) that puts the filter on new microphones; users may run it.
+pub const ATTACH_TASK: &str = r"EliteMic\Attach";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +59,8 @@ pub struct Install {
 pub struct Status {
     pub state: MicState,
     pub microphones: Vec<Microphone>,
-    /// The microphone the filter sits on, when it is on.
+    /// The filtered microphone the trainer records: the default one when it is filtered,
+    /// otherwise the first filtered one.
     pub master: Option<String>,
     pub default_source: Option<String>,
     /// DLL registered for the APO class, and whether it exists.
@@ -62,6 +69,11 @@ pub struct Status {
 }
 
 impl Status {
+    /// Whether the filter sits on this microphone (endpoint id).
+    pub fn is_filtered(&self, id: &str) -> bool {
+        self.installs.iter().any(|i| endpoint_guid(id).eq_ignore_ascii_case(&i.guid))
+    }
+
     /// Whether the trainer, recording the default microphone, records through the filter.
     pub fn is_default(&self) -> bool {
         self.master.is_some() && self.master == self.default_source
@@ -98,13 +110,15 @@ pub fn status() -> Result<Status> {
         devices::microphones()?.into_iter().map(|e| Microphone { name: e.id, description: e.name }).collect();
     let installs = installs();
     let dll = registered_dll();
-    let master = installs.first().and_then(|i| microphones.iter().find(|m| endpoint_guid(&m.name).eq_ignore_ascii_case(&i.guid))).map(|m| m.name.clone());
+    let filtered = |id: &str| installs.iter().any(|i| endpoint_guid(id).eq_ignore_ascii_case(&i.guid));
+    let default_source = default_microphone();
+    let master = default_source.clone().filter(|d| filtered(d)).or_else(|| microphones.iter().find(|m| filtered(&m.name)).map(|m| m.name.clone()));
     let state = match (installs.len(), &master, dll.as_ref().is_some_and(|d| d.is_file())) {
         (0, _, _) => MicState::Off,
-        (1, Some(_), true) => MicState::On,
+        (_, Some(_), true) => MicState::On,
         _ => MicState::Inconsistent,
     };
-    Ok(Status { state, microphones, master, default_source: default_microphone(), dll, installs })
+    Ok(Status { state, microphones, master, default_source, dll, installs })
 }
 
 pub fn find_dll(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -163,6 +177,7 @@ fn prepare_data_dir() -> Result<()> {
         bail!("icacls failed: {}", String::from_utf8_lossy(&out.stdout));
     }
     Link::open().context("create the link file")?;
+    crate::calls::Calls::open().context("create the calls file")?;
     Ok(())
 }
 
@@ -177,9 +192,32 @@ fn parse_multi(value: &Value) -> Vec<String> {
     wide.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
 
+/// InprocServer32 of an effect, and its name for the message.
+fn effect_info(clsid: &str) -> (Option<String>, Option<String>) {
+    let dll = Key::open(&format!(r"SOFTWARE\Classes\CLSID\{clsid}\InprocServer32"), Access::Read).ok().flatten().and_then(|k| k.get_string(""));
+    let name = Key::open(&format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{clsid}"), Access::Read)
+        .ok()
+        .flatten()
+        .and_then(|k| k.get_string("FriendlyName"))
+        .or_else(|| Key::open(&format!(r"SOFTWARE\Classes\CLSID\{clsid}"), Access::Read).ok().flatten().and_then(|k| k.get_string("")));
+    (dll, name)
+}
+
 fn install(guid: &str, mode: Mode) -> Result<()> {
     let backup_path = format!(r"{BACKUP}\{guid}");
     let fx = Key::create(&fx_path(guid), true).with_context(|| format!("open {}", fx_path(guid)))?;
+    let ops = apo_plan::install_ops(mode, |name| fx.get(name).ok().flatten().is_some());
+    let foreign = apo_plan::foreign_effects(&ops, |name| fx.get(name).ok().flatten().map(|v| parse_multi(&v)).unwrap_or_default(), |c| effect_info(c).0);
+    if !foreign.is_empty() {
+        let list: Vec<String> = foreign
+            .iter()
+            .map(|f| {
+                let name = effect_info(&f.clsid).1.unwrap_or_else(|| f.clsid.clone());
+                format!("{name} ({})", f.dll.as_deref().unwrap_or("dll unknown"))
+            })
+            .collect();
+        bail!("the microphone already has the driver's own effects: {}. EliteMic does not replace them; use another microphone (a USB headset) or remove those effects first", list.join(", "));
+    }
     if Key::open(&backup_path, Access::Read)?.is_none() {
         let backup = Key::create(&backup_path, false)?;
         let mut absent = Vec::new();
@@ -191,7 +229,7 @@ fn install(guid: &str, mode: Mode) -> Result<()> {
         }
         backup.set(ABSENT, &multi_strings(&absent))?;
     }
-    for op in apo_plan::install_ops(mode, |name| fx.get(name).ok().flatten().is_some()) {
+    for op in ops {
         match op {
             Op::SetString(name, value) => fx.set(name, &Value::string(&value))?,
             Op::SetMultiString(name, value) => fx.set(name, &Value::multi_string(&value))?,
@@ -245,6 +283,15 @@ fn endpoints_with_traces() -> Vec<String> {
     guids
 }
 
+/// Restarting the audio services drops every open stream; never do it under a running call.
+fn ensure_nobody_records() -> Result<()> {
+    let busy = devices::recording_processes();
+    if !busy.is_empty() {
+        bail!("the microphone is in use by {} (a call or a recording); restarting Windows audio now would cut it off. Try again when it is free", busy.join(", "));
+    }
+    Ok(())
+}
+
 fn require_admin() -> Result<()> {
     if !is_elevated() {
         bail!("administrator rights are required (run elevated)");
@@ -264,6 +311,9 @@ pub struct OnOptions<'a> {
 /// Puts the filter on one microphone (taking it off any other) and returns its endpoint id.
 pub fn on(options: &OnOptions) -> Result<String> {
     require_admin()?;
+    if options.restart {
+        ensure_nobody_records()?;
+    }
     let dll = find_dll(options.dll)?;
     let microphones = devices::microphones()?;
     let wanted = |m: &&devices::Endpoint| options.source.is_some_and(|s| m.id.eq_ignore_ascii_case(s) || endpoint_guid(&m.id).eq_ignore_ascii_case(s));
@@ -286,9 +336,70 @@ pub fn on(options: &OnOptions) -> Result<String> {
     Ok(target.id)
 }
 
+#[derive(Debug, Default)]
+pub struct AllReport {
+    /// Microphones the filter was put on now.
+    pub added: Vec<String>,
+    /// Microphones left alone, with the reason (vendor effects).
+    pub skipped: Vec<(String, String)>,
+    pub restarted: bool,
+    /// Windows audio still has to be restarted (somebody records); the next run does it.
+    pub pending: bool,
+}
+
+/// Puts the filter on every microphone that has no vendor effects, leaving the ones that
+/// already have it untouched. Restarts Windows audio only when something changed (or a
+/// previous run left a restart pending) and nobody records; otherwise the restart waits for
+/// the next run. Run by the installer and the SYSTEM task `EliteMic\Attach`.
+/// `reload`: the DLL was replaced in place (an update), so Windows audio must load it again.
+pub fn on_all(dll: Option<&Path>, mode: Mode, restart: bool, reload: bool) -> Result<AllReport> {
+    require_admin()?;
+    let dll = find_dll(dll)?;
+    let dll_changed = registered_dll().is_none_or(|d| !d.as_os_str().eq_ignore_ascii_case(dll.as_os_str()));
+    register(&dll)?;
+    prepare_data_dir()?;
+    let mut report = AllReport::default();
+    for mic in devices::microphones()? {
+        let guid = endpoint_guid(&mic.id);
+        let fx = Key::open(&fx_path(guid), Access::Read)?;
+        if fx.is_some_and(|fx| apo_plan::installed_slot(|name| fx.get_string(name)).is_some()) {
+            continue;
+        }
+        match install(guid, mode) {
+            Ok(()) => report.added.push(mic.name),
+            Err(error) => report.skipped.push((mic.name, format!("{error:#}"))),
+        }
+    }
+    let state = Key::create(STATE, false)?;
+    let pending = state.get(PENDING_RESTART)?.is_some();
+    if restart && (pending || reload || dll_changed || !report.added.is_empty()) {
+        if devices::recording_processes().is_empty() {
+            restart_audio().context("restart the audio services")?;
+            state.delete(PENDING_RESTART)?;
+            report.restarted = true;
+        } else {
+            state.set(PENDING_RESTART, &Value::dword(1))?;
+            report.pending = true;
+        }
+    }
+    Ok(report)
+}
+
+/// Asks the SYSTEM task to put the filter on new microphones; no administrator rights needed.
+pub fn request_attach() -> Result<()> {
+    let out = Command::new("schtasks").args(["/Run", "/TN", ATTACH_TASK]).creation_flags(CREATE_NO_WINDOW).output().context("schtasks")?;
+    if !out.status.success() {
+        bail!("the EliteMic task is not installed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 /// Takes the filter off every microphone; returns how many endpoints were restored.
 pub fn off(restart: bool) -> Result<usize> {
     require_admin()?;
+    if restart && !endpoints_with_traces().is_empty() {
+        ensure_nobody_records()?;
+    }
     let mut count = 0;
     for guid in endpoints_with_traces() {
         count += restore(&guid)? as usize;

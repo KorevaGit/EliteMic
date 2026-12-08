@@ -74,19 +74,22 @@ fn make_default() -> Result<()> {
     mic::set_default()
 }
 
-/// Installing the APO needs administrator rights: `elitemic.exe on` runs behind a UAC prompt.
-/// Parameters reach the filter through the link once it runs.
+/// The installer puts the filter on every microphone, so choosing a headset only makes it the
+/// default microphone: no administrator rights. A headset plugged in later gets the filter
+/// from the SYSTEM task `EliteMic\Attach`, which a user may start; only without that task
+/// (a development build) the filter is put on behind a UAC prompt.
 #[cfg(windows)]
-fn start(source: Option<&str>, _params: Params, default: bool) -> Result<()> {
-    let mut args = vec!["on"];
-    if let Some(source) = source {
-        args.extend(["--source", source]);
+fn start(source: Option<&str>, _params: Params, _default: bool) -> Result<()> {
+    let status = mic::status()?;
+    let target = source.map(str::to_string).or(status.default_source.clone()).ok_or_else(|| anyhow::anyhow!("Микрофон не найден"))?;
+    if status.is_filtered(&target) {
+        return mic::set_default_microphone(&target);
     }
-    mic::run_elevated(&args).map_err(|e| if e.to_string().contains("not granted") { anyhow::anyhow!("Нужны права администратора") } else { e })?;
-    if default {
-        let _ = make_default();
+    if mic::request_attach().is_ok() {
+        anyhow::bail!("EliteMic подключается к этому микрофону — подождите минуту. Если идёт звонок или запись, подключится после них");
     }
-    Ok(())
+    mic::run_elevated(&["on", "--source", &target]).map_err(|e| if e.to_string().contains("not granted") { anyhow::anyhow!("Нужны права администратора") } else { e })?;
+    mic::set_default_microphone(&target)
 }
 
 #[cfg(windows)]

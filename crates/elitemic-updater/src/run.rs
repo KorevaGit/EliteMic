@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::VerifyingKey;
-use elitemic_host::update::{package_name, MANIFEST_KEY};
+use elitemic_host::update::{manifest_key, package_name};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -57,7 +57,7 @@ impl Provisioning {
     }
 
     pub fn manifest_url(&self) -> String {
-        format!("{}/{MANIFEST_KEY}", self.base_url)
+        format!("{}/{}", self.base_url, manifest_key())
     }
 }
 
@@ -165,7 +165,7 @@ impl Tick<'_> {
         if package.exists() && matches(package, manifest) {
             return Ok(());
         }
-        let part = package.with_extension("deb.part");
+        let part = package.with_file_name(format!("{}.part", package.file_name().unwrap_or_default().to_string_lossy()));
         let limit = if manifest.size > 0 { manifest.size } else { MAX_PACKAGE };
         let result = self.channel.download(&manifest.url, &part, limit.min(MAX_PACKAGE)).context("пакет не скачался").and_then(|()| {
             // Only what is signed is installed: the hash comes from the signed manifest.
@@ -266,13 +266,13 @@ mod tests {
     }
 
     fn channel(version: &str, package: &[u8], claimed: Option<&[u8]>) -> FakeChannel {
-        let url = format!("{BASE}/releases/elitemic/linux/EliteMic-{version}.deb");
+        let url = format!("{BASE}/{}", elitemic_host::update::package_key(version));
         let claimed = claimed.unwrap_or(package);
         let hash: String = Sha256::digest(claimed).iter().map(|b| format!("{b:02x}")).collect();
         let size = claimed.len();
         let payload = serde_json::json!({"format":1,"version":version,"url":url,"sha256":hash,"size":size,"published_at":"","notes":""}).to_string();
         let mut files = HashMap::new();
-        files.insert(format!("{BASE}/{MANIFEST_KEY}"), manifest::sign(payload.as_bytes(), &key()).into_bytes());
+        files.insert(format!("{BASE}/{}", manifest_key()), manifest::sign(payload.as_bytes(), &key()).into_bytes());
         files.insert(url, package.to_vec());
         FakeChannel(files)
     }
@@ -296,8 +296,8 @@ mod tests {
         let machine = FakeMachine { installed: Some([0, 1, 0]), apps: vec![app()], install_ok: true, ..Default::default() };
         let (outcome, _, dir) = tick(&machine, &channel("0.2.0", b"package", None), "newer");
         assert_eq!(outcome, Outcome::Installed);
-        assert_eq!(*machine.calls.borrow(), ["stop", "install EliteMic-0.2.0.deb", "relaunch"]);
-        assert!(dir.join("EliteMic-0.2.0.deb").exists());
+        assert_eq!(*machine.calls.borrow(), ["stop", format!("install {}", package_name("0.2.0")).as_str(), "relaunch"]);
+        assert!(dir.join(package_name("0.2.0")).exists());
     }
 
     #[test]

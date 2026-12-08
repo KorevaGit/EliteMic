@@ -80,11 +80,8 @@ pub struct App {
     /// `None` where login start is not offered (Windows, until it has a tray).
     autostart: Option<bool>,
     /// When "Проверить обновления" was pressed; the status is awaited until it is newer.
-    #[cfg_attr(windows, allow(dead_code))]
     update_asked: Option<std::time::SystemTime>,
-    #[cfg_attr(windows, allow(dead_code))]
     update_status: Option<String>,
-    #[cfg_attr(windows, allow(dead_code))]
     update_polled: Instant,
 }
 
@@ -171,6 +168,10 @@ impl App {
                 }
                 ctx.request_repaint();
             });
+            crate::tray::spawn();
+        }
+        #[cfg(windows)]
+        if options.demo.is_none() && options.screenshot.is_none() {
             crate::tray::spawn();
         }
         let mut backend = match &options.demo {
@@ -514,7 +515,6 @@ impl App {
 
     /// Version and the channel, as in EliteSIP and EliteRec settings: the button wakes the
     /// updater service, its answer appears under it.
-    #[cfg(unix)]
     fn updates(&mut self, ui: &mut Ui, t: &Theme) {
         use elitemic_host::update;
         let p = t.p;
@@ -542,7 +542,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let waiting = self.update_asked.is_some();
                 let label = if waiting { "Проверяю…" } else { "Проверить обновления" };
-                let hint = if available { "Спросить канал обновлений EliteSIP сейчас, не дожидаясь проверки по расписанию" } else { "Обновления приходят только в установленную из пакета программу" };
+                let hint = if available { "Спросить канал обновлений EliteSIP сейчас, не дожидаясь проверки по расписанию" } else { "Обновления приходят только в установленную программу" };
                 if ui.add_enabled_ui(available && !waiting, |ui| button(ui, t, label)).inner.on_hover_text(hint).clicked() && update::request_check() {
                     self.update_asked = Some(std::time::SystemTime::now());
                     self.update_polled = Instant::now();
@@ -552,12 +552,6 @@ impl App {
         if let Some(line) = self.update_status.as_ref().filter(|_| available) {
             caption(ui, p.faint, line);
         }
-    }
-
-    #[cfg(windows)]
-    fn updates(&mut self, ui: &mut Ui, t: &Theme) {
-        ui.add_space(2.0);
-        ui.label(RichText::new(format!("Версия {}", env!("CARGO_PKG_VERSION"))).font(body(12.5)).color(t.p.ink));
     }
 
     fn problem(&mut self, ui: &mut Ui, t: &Theme, title: &str, detail: &str, action: &str, retry: Request) {

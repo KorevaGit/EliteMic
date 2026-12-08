@@ -25,6 +25,10 @@ Product context: `PRODUCT.md`. UI language: Russian only.
     device (IPolicyConfig), `Recorder` that keeps the filter running for the meter.
     Link file: `%ProgramData%\EliteMic\elitemic.link`, APO log next to it (`apo.log`).
   - `apo_plan.rs` - which FxProperties values are written (testable on any OS).
+- `crates/elitemic-host/src/calls.rs` - "a call is on" signal `%ProgramData%\EliteMic\calls` (16 bytes: `EMCL`,
+  version 1, u64 deadline in Unix ms). Win EliteSIP (`EliteMicCallSignal.cs`) extends it to now+3 s every second
+  while a line holds the microphone; the APO passes audio through until the deadline. Streams opened in
+  communications or RAW processing mode are passed through too (`Initialize` reads `APOInitSystemEffects2`).
 - `crates/elitemic-apo` - `elitemic_apo.dll`, COM APO (`windows` crate `#[implement]`). CLSID in
   `apo_plan::APO_CLSID`. Default slot LFX (pre-mix), `--mode sfx` as fallback.
 - `crates/elitemic-ladspa` - `libelitemic_ladspa.so`, label `elitemic_mono`, 48 kHz mono.
@@ -142,6 +146,24 @@ Windows: cross-built only, not yet run on a real Windows machine.
 - Licence like EliteSIP: public repository, proprietary (`packaging/debian/copyright`), no LICENSE file.
 - Disk on the dev Mac is nearly full: delete `target/debug` and `target/*/release/deps` after builds.
 - Windows: zig ignores rustc's .def file, so `crates/elitemic-apo/exports.def` is passed by build.rs.
+- Windows, coexisting with EliteSIP and vendor effects (Dell Waves MaxxAudio crashed audiodg on EliteSIP seats):
+  `elitemic on` refuses a microphone whose touched FX slots (including composite `,13/,14/,15`) hold a non-Microsoft
+  APO (`apo_plan::foreign_effects`; only `WMALFXGFXDSP.dll`/`MsApoFxProxy.dll` in System32 count as Windows' own),
+  refuses to restart Windows audio while another process records (`recording_processes`, e.g. a call), and the
+  default-device switch leaves the communications role alone (EliteSIP's).
+- Windows APO is created aggregated by audiodg (outer IUnknown in CreateInstance, like Equalizer APO);
+  `crates/elitemic-apo/src/aggregate.rs` wraps the `#[implement]` object. Refusing aggregation or a format
+  makes every app report the microphone as busy, so unprocessable formats are passed through, not refused.
+  `cargo run -p elitemic-apo --example harness` drives create/Initialize/formats/Lock/Process in-process.
+- Windows without admin rights: the installer runs `elitemic on --all --default` (filter on every microphone
+  without vendor effects, idempotent, restarts audio only on change and when nobody records, otherwise
+  `HKLM\SOFTWARE\EliteMic\PendingRestart`) and creates the SYSTEM task `EliteMic\Attach` (`on --all` at
+  logon and every 5 min, runnable by users). The window switches headsets by changing the default
+  microphone; an unfiltered one starts the task (`win::request_attach`).
+- A DLL loaded in audiodg cannot be overwritten but can be renamed: `mv target/release/elitemic_apo.dll
+  target/release/elitemic_apo.old.dll`, rebuild, then `elitemic on --all` (elevated) loads the new one.
+- Windows native build on this PC: rustup `stable-x86_64-pc-windows-gnu` + WinLibs MinGW (dlltool) on PATH;
+  `cargo test -p elitemic-dsp -p elitemic-host -p elitemic-apo -p elitemic-cli -p elitemic-gui` (the updater is Linux-only).
 - Windows: the APO runs inside audiodg.exe; never allocate or log in `APOProcess` (panics are
   caught and switch the filter to pass-through).
 - Disk: a clean Windows build needs ~1.3 GB in `target/x86_64-pc-windows-gnu`; build with

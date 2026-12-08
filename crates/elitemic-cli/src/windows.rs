@@ -12,8 +12,17 @@ use elitemic_host::win::{self, MicState, OnOptions};
 pub struct OnArgs {
     /// Microphone to filter (endpoint id or {guid} from `elitemic sources`); defaults to the
     /// saved one, then to the default microphone
-    #[arg(long)]
+    #[arg(long, conflicts_with = "all")]
     source: Option<String>,
+    /// Put the filter on every microphone without vendor effects (installer, SYSTEM task);
+    /// microphones that already have it are left alone, Windows audio restarts only when
+    /// something changed and nobody records
+    #[arg(long)]
+    all: bool,
+    /// With --all: elitemic_apo.dll was replaced (an update); restart Windows audio to load it,
+    /// or as soon as nobody records
+    #[arg(long, requires = "all")]
+    reload: bool,
     /// Effect slot: lfx (pre-mix, like Equalizer APO) or sfx (stream effect); try sfx if lfx
     /// does not filter on some driver
     #[arg(long, default_value = "lfx", value_parser = parse_mode)]
@@ -79,12 +88,37 @@ pub fn status() -> Result<()> {
     if status.state == MicState::On && !status.is_default() {
         println!("warning: the filtered microphone is not the default one (`elitemic default`)");
     }
+    let busy = win::recording_processes();
+    let call = elitemic_host::calls::Calls::open().is_ok_and(|c| c.active());
+    println!("EliteSIP call: {}", if call { "on (filter passes the microphone through)" } else { "off" });
+    println!("recording now: {}", if busy.is_empty() { "nobody".into() } else { busy.join(", ") });
     crate::print_filter("nobody is recording from the microphone");
     println!("log: {}", elitemic_host::data_dir().join("apo.log").display());
     Ok(())
 }
 
 pub fn on(args: &OnArgs, params: Params) -> Result<()> {
+    if args.all {
+        let report = win::on_all(args.dll.as_deref(), args.mode, !args.no_restart, args.reload)?;
+        for name in &report.added {
+            println!("filter put on {name}");
+        }
+        for (name, reason) in &report.skipped {
+            println!("skipped {name}: {reason}");
+        }
+        if report.restarted {
+            println!("Windows audio restarted");
+        } else if report.pending {
+            println!("somebody records: Windows audio restarts on the next run");
+        }
+        Link::open()?.send_params(&params);
+        if args.default {
+            if let Some(id) = win::status()?.master {
+                win::set_default_microphone(&id)?;
+            }
+        }
+        return Ok(());
+    }
     let source = args.source.clone().or(Settings::load().source);
     let options = OnOptions { source: source.as_deref(), dll: args.dll.as_deref(), mode: args.mode, restart: !args.no_restart };
     let id = win::on(&options)?;

@@ -162,6 +162,7 @@ pub fn slider(ui: &mut Ui, theme: &Theme, width: f32, value: &mut f32, range: Ra
 
 
 #[derive(Clone, Copy)]
+#[cfg_attr(windows, allow(dead_code))]
 pub enum Glyph {
     Reset,
     Tune,
@@ -261,6 +262,7 @@ pub fn icon_button(ui: &mut Ui, theme: &Theme, g: Glyph, on: bool, label: &str) 
 }
 
 /// A flat row of the tray menu, like EliteSIP's `Button.tray-menu`: glyph, label, optional tick.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn menu_row(ui: &mut Ui, theme: &Theme, g: Glyph, text: &str, checked: Option<bool>) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let enabled = ui.is_enabled();
@@ -281,6 +283,7 @@ pub fn menu_row(ui: &mut Ui, theme: &Theme, g: Glyph, text: &str, checked: Optio
     response
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub fn separator(ui: &mut Ui, theme: &Theme) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
     ui.painter().hline(rect.left() + 6.0..=rect.right() - 6.0, rect.center().y, Stroke::new(1.0, theme.p.line));

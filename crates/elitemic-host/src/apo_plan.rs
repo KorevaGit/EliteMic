@@ -11,6 +11,11 @@ pub const GFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},2";
 pub const SFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
 pub const MFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6";
 pub const EFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7";
+/// Composite slots (REG_MULTI_SZ, several CLSIDs); drivers with Waves or Dolby often use them,
+/// and Windows prefers them to the single-CLSID slots.
+pub const SFX_COMPOSITE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13";
+pub const MFX_COMPOSITE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
+pub const EFX_COMPOSITE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
 pub const SFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
 /// PKEY_AudioEndpoint_Disable_SysFx: "Audio enhancements" switched off for the device.
 pub const DISABLE_ENHANCEMENTS: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
@@ -18,7 +23,9 @@ pub const DEFAULT_MODE: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
 
 pub const SLOTS: [&str; 5] = [LFX, GFX, SFX, MFX, EFX];
 /// Everything `install_ops` may touch; backed up before and restored on removal.
-pub const TOUCHED: [&str; 7] = [LFX, GFX, SFX, MFX, EFX, SFX_MODES, DISABLE_ENHANCEMENTS];
+pub const TOUCHED: [&str; 10] = [LFX, GFX, SFX, MFX, EFX, SFX_COMPOSITE, MFX_COMPOSITE, EFX_COMPOSITE, SFX_MODES, DISABLE_ENHANCEMENTS];
+/// Windows' own effect DLLs (in System32): EliteMic may take their place, they come back on removal.
+const MICROSOFT_DLLS: [&str; 2] = ["wmalfxgfxdsp.dll", "msapofxproxy.dll"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -48,9 +55,17 @@ pub enum Op {
 pub fn install_ops(mode: Mode, exists: impl Fn(&str) -> bool) -> Vec<Op> {
     let ours = || APO_CLSID.to_string();
     let mut ops = match mode {
-        Mode::Lfx => vec![Op::SetString(LFX, ours()), Op::Delete(SFX), Op::Delete(MFX), Op::Delete(EFX)],
+        Mode::Lfx => vec![
+            Op::SetString(LFX, ours()),
+            Op::Delete(SFX),
+            Op::Delete(MFX),
+            Op::Delete(EFX),
+            Op::Delete(SFX_COMPOSITE),
+            Op::Delete(MFX_COMPOSITE),
+            Op::Delete(EFX_COMPOSITE),
+        ],
         Mode::Sfx => {
-            let mut ops = vec![Op::Delete(LFX), Op::Delete(GFX), Op::SetString(SFX, ours())];
+            let mut ops = vec![Op::Delete(LFX), Op::Delete(GFX), Op::SetString(SFX, ours()), Op::Delete(SFX_COMPOSITE)];
             if !exists(SFX_MODES) {
                 ops.push(Op::SetMultiString(SFX_MODES, DEFAULT_MODE.into()));
             }
@@ -60,6 +75,44 @@ pub fn install_ops(mode: Mode, exists: impl Fn(&str) -> bool) -> Vec<Op> {
     ops.push(Op::Delete(DISABLE_ENHANCEMENTS));
     ops.retain(|op| !matches!(op, Op::Delete(name) if !exists(name)));
     ops
+}
+
+/// An effect another vendor put on the microphone (Waves MaxxAudio, Realtek, Dolby...) that
+/// installing would remove. EliteMic refuses then: those effects run in the same audiodg.exe as
+/// EliteSIP's calls, and taking them off (or switching "enhancements" back on) changes the sound
+/// of every application on that microphone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Foreign {
+    pub slot: &'static str,
+    pub clsid: String,
+    pub dll: Option<String>,
+}
+
+pub fn is_microsoft_dll(path: &str) -> bool {
+    let path = path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let (dir, file) = path.rsplit_once('\\').unwrap_or(("", &path));
+    let system32 = dir == r"%systemroot%\system32" || dir == r"%windir%\system32" || dir.ends_with(r":\windows\system32");
+    (system32 || dir.is_empty()) && MICROSOFT_DLLS.contains(&file)
+}
+
+/// Foreign effects in the slots `ops` would overwrite or delete. `values` lists the CLSIDs in
+/// a value (several for composite slots), `dll_of` gives a CLSID's InprocServer32.
+pub fn foreign_effects(ops: &[Op], values: impl Fn(&str) -> Vec<String>, dll_of: impl Fn(&str) -> Option<String>) -> Vec<Foreign> {
+    let effect_slots = [LFX, GFX, SFX, MFX, EFX, SFX_COMPOSITE, MFX_COMPOSITE, EFX_COMPOSITE];
+    let slots = ops.iter().filter_map(|op| match op {
+        Op::SetString(name, _) | Op::Delete(name) => effect_slots.into_iter().find(|s| s == name),
+        Op::SetMultiString(..) => None,
+    });
+    let mut found = Vec::new();
+    for slot in slots {
+        for clsid in values(slot).into_iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && !is_ours(v)) {
+            let dll = dll_of(&clsid);
+            if !dll.as_deref().is_some_and(is_microsoft_dll) {
+                found.push(Foreign { slot, clsid, dll });
+            }
+        }
+    }
+    found
 }
 
 pub fn is_ours(value: &str) -> bool {
@@ -77,9 +130,12 @@ mod tests {
 
     #[test]
     fn lfx_install_clears_newer_slots_that_exist() {
-        let present = [SFX, MFX, GFX, DISABLE_ENHANCEMENTS];
+        let present = [SFX, MFX, GFX, MFX_COMPOSITE, DISABLE_ENHANCEMENTS];
         let ops = install_ops(Mode::Lfx, |n| present.contains(&n));
-        assert_eq!(ops, vec![Op::SetString(LFX, APO_CLSID.into()), Op::Delete(SFX), Op::Delete(MFX), Op::Delete(DISABLE_ENHANCEMENTS)]);
+        assert_eq!(
+            ops,
+            vec![Op::SetString(LFX, APO_CLSID.into()), Op::Delete(SFX), Op::Delete(MFX), Op::Delete(MFX_COMPOSITE), Op::Delete(DISABLE_ENHANCEMENTS)]
+        );
     }
 
     #[test]
@@ -105,5 +161,44 @@ mod tests {
         let lower = APO_CLSID.to_lowercase();
         assert_eq!(installed_slot(|n| (n == SFX).then(|| lower.clone())), Some(SFX));
         assert_eq!(installed_slot(|n| (n == LFX).then(|| "{62dc1a93-ae24-464c-a43e-452f824c4250}".into())), None);
+    }
+
+    const WAVES: &str = "{AD31A5A4-8B4A-4ED6-9E07-5A4BC8D0F0A2}";
+    const WINDOWS_FX: &str = "{62dc1a93-ae24-464c-a43e-452f824c4250}";
+
+    fn dll(clsid: &str) -> Option<String> {
+        match clsid {
+            WAVES => Some(r"C:\Windows\System32\DriverStore\FileRepository\maxx.inf_amd64\MaxxAudioAPO64.dll".into()),
+            WINDOWS_FX => Some(r"%SystemRoot%\System32\WMALFXGFXDSP.dll".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn vendor_effects_block_the_install_windows_ones_do_not() {
+        let ops = install_ops(Mode::Lfx, |_| true);
+        let windows_only = |n: &str| if n == LFX { vec![WINDOWS_FX.to_string()] } else { Vec::new() };
+        assert!(foreign_effects(&ops, windows_only, dll).is_empty());
+        let waves = |n: &str| if n == MFX_COMPOSITE { vec![WINDOWS_FX.to_string(), WAVES.to_string()] } else { Vec::new() };
+        let found = foreign_effects(&ops, waves, dll);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].slot, found[0].clsid.as_str()), (MFX_COMPOSITE, WAVES));
+    }
+
+    #[test]
+    fn unknown_or_ours_effects() {
+        let ops = install_ops(Mode::Lfx, |_| true);
+        assert_eq!(foreign_effects(&ops, |n| if n == SFX { vec!["{0000}".into()] } else { Vec::new() }, dll).len(), 1);
+        assert!(foreign_effects(&ops, |n| if n == LFX { vec![APO_CLSID.to_lowercase()] } else { Vec::new() }, dll).is_empty());
+        // GFX stays untouched in LFX mode, so a vendor effect there does not matter.
+        assert!(foreign_effects(&ops, |n| if n == GFX { vec![WAVES.into()] } else { Vec::new() }, dll).is_empty());
+    }
+
+    #[test]
+    fn microsoft_dlls_only_from_system32() {
+        assert!(is_microsoft_dll(r"%SystemRoot%\System32\WMALFXGFXDSP.dll"));
+        assert!(is_microsoft_dll(r"C:\Windows\system32\MsApoFxProxy.dll"));
+        assert!(!is_microsoft_dll(r"C:\Windows\System32\DriverStore\FileRepository\x\WMALFXGFXDSP.dll"));
+        assert!(!is_microsoft_dll(r"C:\Windows\System32\MaxxAudioAPO64.dll"));
     }
 }

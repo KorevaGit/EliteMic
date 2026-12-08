@@ -3,6 +3,8 @@
 //! `elitemic_host::win`), so every application recording that microphone gets filtered sound.
 
 #[cfg(windows)]
+mod aggregate;
+#[cfg(windows)]
 mod apo;
 #[cfg(windows)]
 mod log;

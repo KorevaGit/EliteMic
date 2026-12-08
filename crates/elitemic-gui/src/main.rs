@@ -15,6 +15,9 @@ mod sni;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(windows)]
+#[path = "tray_win.rs"]
+mod tray;
 mod widgets;
 
 use std::path::PathBuf;
@@ -34,6 +37,11 @@ fn options() -> app::Options {
             #[cfg(target_os = "linux")]
             elitemic_host::autostart::TRAY_ARG => {
                 tray::run(args.any(|a| a == "--no-mic"));
+                std::process::exit(0);
+            }
+            #[cfg(windows)]
+            elitemic_host::autostart::TRAY_ARG => {
+                tray::run();
                 std::process::exit(0);
             }
             "--light" => options.palette = Some(theme::LIGHT),
@@ -76,6 +84,10 @@ fn main() -> eframe::Result {
     // Opening the app again (menu, tray) brings the open window forward.
     #[cfg(target_os = "linux")]
     if options.demo.is_none() && options.screenshot.is_none() && instance::send(instance::Role::Window, "show") {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if options.demo.is_none() && options.screenshot.is_none() && tray::show_existing_window() {
         return Ok(());
     }
     let icon = IconData { rgba: brand::icon_rgba(64), width: 64, height: 64 };
