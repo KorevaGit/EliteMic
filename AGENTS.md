@@ -105,7 +105,8 @@ Real hardware: Mint 22.3 (PipeWire 1.0.5), JBL Quantum350 USB headset - filter r
 Slow CPU (container `--cpus=0.35`, PulseAudio 13.99): neighbour -75 dB, 19 of 972 speech frames lost, mostly while
 learning the voice in the first 5 s.
 
-Windows: cross-built only, not yet run on a real Windows machine.
+Windows (real PC, JBL Quantum350 + HD Audio mic): APO loads in audiodg and filters; installer, tasks, tray
+and an updater tick against the live channel work. Not yet tested: Dell with Waves, weak CPUs.
 
 ## Conventions
 
@@ -163,7 +164,19 @@ Windows: cross-built only, not yet run on a real Windows machine.
 - A DLL loaded in audiodg cannot be overwritten but can be renamed: `mv target/release/elitemic_apo.dll
   target/release/elitemic_apo.old.dll`, rebuild, then `elitemic on --all` (elevated) loads the new one.
 - Windows native build on this PC: rustup `stable-x86_64-pc-windows-gnu` + WinLibs MinGW (dlltool) on PATH;
-  `cargo test -p elitemic-dsp -p elitemic-host -p elitemic-apo -p elitemic-cli -p elitemic-gui` (the updater is Linux-only).
+  `cargo test --workspace --exclude elitemic-ladspa` (the updater builds on Windows too). Work from `C:\projects`:
+  the E: drive dropped out under build load twice (and zeroed a git ref).
+- Windows release: `python scripts/release-windows.py --version X.Y.Z --notes "..."` (`--dry-run`, `--verify-only`):
+  builds, NSIS installer with the line's provisioning.json, signs `releases/elitemic/windows/current.json`
+  with the EliteMic Windows key, PUTs installer then manifest, checks what the channel serves. Keys and
+  provisioning in `%APPDATA%\EliteMic-release\windows` (copy in `E:\projects\Keys\EliteMic-windows-release`),
+  server credentials in `%APPDATA%\EliteSIP-release\publish.local.json`. Server: `elitesip_update` serves
+  `releases/elitemic/windows/` since `f421047`.
+- Windows updater: SYSTEM task `EliteMic\Update` (startup, every 4 h, users may start it: the window's
+  "Проверить обновления", the tray a minute after login) runs `elitemic-updater.exe`: signed manifest,
+  installer into `%ProgramData%\EliteMicUpdater` (SYSTEM/admins only), skipped while somebody records,
+  then `setup.exe /S`. The installer renames running files (`*.old`) instead of closing them and runs
+  `elitemic on --all --reload`. Tray: `tray_win.rs` (Shell_NotifyIcon), `HKLM\...\Run` `--tray`.
 - Windows: the APO runs inside audiodg.exe; never allocate or log in `APOProcess` (panics are
   caught and switch the filter to pass-through).
 - Disk: a clean Windows build needs ~1.3 GB in `target/x86_64-pc-windows-gnu`; build with

@@ -76,7 +76,7 @@ Section "EliteMic"
   nsExec::ExecToLog 'icacls "$INSTDIR\provisioning.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F'
 !endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
-  CreateDirectory "$COMMONAPPDATA\EliteMic\updates"
+  CreateDirectory "$APPDATA\EliteMic\updates"
 
   CreateShortcut "$SMPROGRAMS\EliteMic.lnk" "$INSTDIR\elitemic-gui.exe" "" "$INSTDIR\elitemic.ico"
   CreateShortcut "$DESKTOP\EliteMic.lnk" "$INSTDIR\elitemic-gui.exe" "" "$INSTDIR\elitemic.ico"
@@ -141,7 +141,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\EliteMic.lnk"
   Delete "$DESKTOP\EliteMic.lnk"
   RMDir /r "$APPDATA\EliteMic"
-  RMDir /r "$COMMONAPPDATA\EliteMicUpdater"
+  RMDir /r "$APPDATA\EliteMicUpdater"
   DeleteRegKey HKLM "Software\EliteMic"
   DeleteRegKey HKLM "${UNINST}"
 SectionEnd
