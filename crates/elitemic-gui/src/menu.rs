@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use eframe::egui::X11WindowType;
-use eframe::egui::{self, vec2, Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Stroke, Ui, ViewportBuilder, ViewportCommand};
+use eframe::egui::{self, vec2, Color32, Frame, Key, Margin, Pos2, RichText, Stroke, Ui, ViewportBuilder, ViewportCommand};
 use elitemic_host::link::Link;
 use elitemic_host::settings::Settings;
 
@@ -19,20 +19,26 @@ use crate::widgets::{menu_row, separator, Glyph};
 use crate::{app, fonts};
 
 pub const WIDTH: f32 = 260.0;
-/// Around the frame, for its shadow.
-const OUTSET: f32 = 6.0;
+/// Around the frame, for its shadow. None on Windows: a transparent OpenGL window is black on
+/// some drivers, so the menu there is an opaque rectangle (Windows 11 rounds and shadows it).
+const OUTSET: f32 = if cfg!(windows) { 0.0 } else { 6.0 };
 
 pub fn viewport(x: f32, y: f32) -> ViewportBuilder {
     let builder = ViewportBuilder::default()
         .with_title(MENU_TITLE)
         .with_app_id("elitemic-menu")
         .with_decorations(false)
-        .with_transparent(true)
         .with_resizable(false)
         .with_taskbar(false)
         .with_always_on_top()
-        .with_inner_size([WIDTH, 170.0])
-        .with_position([x, y]);
+        .with_inner_size([WIDTH, 170.0]);
+    // Windows: hidden until it has its size, then put at the pointer in real pixels (`place`).
+    #[cfg(windows)]
+    let builder = builder.with_visible(false);
+    #[cfg(not(windows))]
+    let builder = builder.with_transparent(true).with_position([x, y]);
+    #[cfg(windows)]
+    let _ = (x, y);
     #[cfg(target_os = "linux")]
     let builder = builder.with_window_type(X11WindowType::PopupMenu);
     builder
@@ -111,6 +117,20 @@ impl Menu {
 
     /// The anchor is the pointer on the panel: open above it on a bottom panel, below on a top
     /// one, and keep the menu on the monitor.
+    #[cfg(windows)]
+    fn place(&mut self, ctx: &egui::Context, height: f32) {
+        // Wait for the window to take the measured height (a few frames at most).
+        let sized = ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| (r.height() - height).abs() <= 1.0);
+        if !sized && self.opened.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        if crate::shell_win::place_menu(MENU_TITLE, (self.anchor.x as i32, self.anchor.y as i32)) {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            self.placed = true;
+        }
+    }
+
+    #[cfg(not(windows))]
     fn place(&mut self, ctx: &egui::Context, height: f32) {
         let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else { return };
         let size = vec2(WIDTH, height);
@@ -123,7 +143,8 @@ impl Menu {
 
 impl eframe::App for Menu {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
+        // Opaque on Windows (no transparent window there).
+        [0.0, 0.0, 0.0, if cfg!(windows) { 1.0 } else { 0.0 }]
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -131,13 +152,11 @@ impl eframe::App for Menu {
         let t = self.theme.clone();
         let p = t.p;
         let mut height = 0.0;
-        egui::CentralPanel::default().frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::same(OUTSET as i8))).show(ui, |ui| {
-            let frame = Frame::new()
-                .fill(p.surface[1])
-                .stroke(Stroke::new(1.0, p.line))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(6))
-                .shadow(egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(0x38) });
+        let backdrop = if cfg!(windows) { p.surface[1] } else { Color32::TRANSPARENT };
+        egui::CentralPanel::default().frame(Frame::new().fill(backdrop).inner_margin(Margin::same(OUTSET as i8))).show(ui, |ui| {
+            let frame = Frame::new().fill(p.surface[1]).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin::same(6));
+            #[cfg(not(windows))]
+            let frame = frame.corner_radius(egui::CornerRadius::same(12)).shadow(egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(0x38) });
             let inner = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.rows(ui, &ctx);
@@ -149,7 +168,9 @@ impl eframe::App for Menu {
         }
         if !self.placed {
             self.place(&ctx, height);
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            if self.placed {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
         }
         // A click anywhere else takes the focus away: that closes the menu, like a real one.
         let focused = ctx.input(|i| i.viewport().focused);

@@ -3,8 +3,10 @@
 //! application that records the microphone, the trainer included, gets the filtered sound.
 
 mod devices;
+mod diagnose;
 mod reg;
 mod system;
+mod verify;
 
 use std::env;
 use std::fs;
@@ -15,6 +17,7 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 
 pub use devices::{default_microphone, endpoint_guid, recording_processes, set_default_microphone, Recorder};
+pub use diagnose::{gui_log, report, reveal, save_report};
 pub use system::{is_elevated, restart_audio};
 
 use crate::apo_plan::{self, Mode, Op, APO_CLSID, TOUCHED};
@@ -66,9 +69,17 @@ pub struct Status {
     /// DLL registered for the APO class, and whether it exists.
     pub dll: Option<PathBuf>,
     pub installs: Vec<Install>,
+    /// Endpoints (`{guid}`) where the filter is registered but Windows does not load it.
+    pub not_loaded: Vec<String>,
 }
 
 impl Status {
+    /// The filter is written on the microphone the trainer records, yet a test recording
+    /// showed that Windows does not run it there.
+    pub fn master_not_loaded(&self) -> bool {
+        self.master.as_deref().is_some_and(|id| self.not_loaded.iter().any(|g| endpoint_guid(id).eq_ignore_ascii_case(g)))
+    }
+
     /// Whether the filter sits on this microphone (endpoint id).
     pub fn is_filtered(&self, id: &str) -> bool {
         self.installs.iter().any(|i| endpoint_guid(id).eq_ignore_ascii_case(&i.guid))
@@ -118,7 +129,7 @@ pub fn status() -> Result<Status> {
         (_, Some(_), true) => MicState::On,
         _ => MicState::Inconsistent,
     };
-    Ok(Status { state, microphones, master, default_source, dll, installs })
+    Ok(Status { state, microphones, master, default_source, dll, installs, not_loaded: verify::not_loaded() })
 }
 
 pub fn find_dll(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -221,7 +232,10 @@ fn has_composite_fx() -> bool {
 /// driver's (Realtek...). Waves MaxxAudio crashed audiodg on EliteSIP seats, so it is left alone.
 fn plan(fx: &Key, mode: Mode) -> Result<Vec<Op>> {
     let ops = apo_plan::install_ops(mode, |name| fx.get(name).ok().flatten().is_some());
-    let foreign = apo_plan::foreign_effects(&ops, |name| values(fx, name), |c| effect_info(c).0);
+    let mut foreign = apo_plan::foreign_effects(&ops, |name| values(fx, name), |c| effect_info(c).0);
+    // Windows 11 ships more effects of its own than the two classic DLLs (voice clarity...):
+    // anything in System32 that Microsoft made gives way to EliteMic like those do.
+    foreign.retain(|f| !f.dll.as_deref().is_some_and(is_windows_own));
     if foreign.is_empty() {
         return Ok(ops);
     }
@@ -239,6 +253,22 @@ fn plan(fx: &Key, mode: Mode) -> Result<Vec<Op>> {
         bail!("the microphone has the driver's own effects ({}); adding EliteMic next to them needs Windows 11", names.join(", "));
     }
     Ok(chained)
+}
+
+fn is_windows_own(dll: &str) -> bool {
+    apo_plan::in_system32(dll) && system::file_company(dll).is_some_and(|c| c.to_ascii_lowercase().contains("microsoft"))
+}
+
+/// "Audio enhancements: Off" in the sound settings: Windows then loads no effect at all.
+fn enhancements_off(fx: &Key) -> bool {
+    match fx.get(apo_plan::DISABLE_ENHANCEMENTS) {
+        Ok(Some(value)) => match value.as_dword() {
+            Some(number) => number != 0,
+            // A serialized PROPVARIANT: eight bytes of header, then the number.
+            None => value.data.get(8..12).is_some_and(|b| b.iter().any(|x| *x != 0)),
+        },
+        _ => false,
+    }
 }
 
 /// Why EliteMic cannot go on the microphone `id`, if it cannot (read-only, no admin rights).
@@ -369,6 +399,7 @@ pub fn on(options: &OnOptions) -> Result<String> {
     for guid in endpoints_with_traces() {
         restore(&guid)?;
     }
+    verify::forget_all()?;
     install(endpoint_guid(&target.id), options.mode)?;
     if options.restart {
         restart_audio().context("restart the audio services")?;
@@ -385,6 +416,10 @@ pub struct AllReport {
     pub restarted: bool,
     /// Windows audio still has to be restarted (somebody records); the next run does it.
     pub pending: bool,
+    /// Microphones on which Windows does not load the filter in any slot.
+    pub failed: Vec<String>,
+    /// What else happened (slot changes, checks that could not be made).
+    pub notes: Vec<String>,
 }
 
 /// Puts the filter on every microphone that has no vendor effects, leaving the ones that
@@ -399,20 +434,29 @@ pub fn on_all(dll: Option<&Path>, mode: Mode, restart: bool, reload: bool) -> Re
     register(&dll)?;
     prepare_data_dir()?;
     let mut report = AllReport::default();
-    for mic in devices::microphones()? {
+    let microphones = devices::microphones()?;
+    let mut enabled = false;
+    for mic in &microphones {
         let guid = endpoint_guid(&mic.id);
         let fx = Key::open(&fx_path(guid), Access::Read)?;
-        if fx.is_some_and(|fx| apo_plan::installed_slot(|name| values(&fx, name)).is_some()) {
+        if let Some(fx) = fx.filter(|fx| apo_plan::installed_slot(|name| values(fx, name)).is_some()) {
+            // Somebody switched "audio enhancements" off after the install: the filter is
+            // written but Windows skips it.
+            if enhancements_off(&fx) {
+                Key::create(&fx_path(guid), true)?.delete(apo_plan::DISABLE_ENHANCEMENTS)?;
+                report.notes.push(format!("{}: audio enhancements were off, switched back on", mic.name));
+                enabled = true;
+            }
             continue;
         }
         match install(guid, mode) {
-            Ok(()) => report.added.push(mic.name),
-            Err(error) => report.skipped.push((mic.name, format!("{error:#}"))),
+            Ok(()) => report.added.push(mic.name.clone()),
+            Err(error) => report.skipped.push((mic.name.clone(), format!("{error:#}"))),
         }
     }
     let state = Key::create(STATE, false)?;
     let pending = state.get(PENDING_RESTART)?.is_some();
-    if restart && (pending || reload || dll_changed || !report.added.is_empty()) {
+    if restart && (pending || reload || dll_changed || enabled || !report.added.is_empty()) {
         if devices::recording_processes().is_empty() {
             restart_audio().context("restart the audio services")?;
             state.delete(PENDING_RESTART)?;
@@ -421,6 +465,12 @@ pub fn on_all(dll: Option<&Path>, mode: Mode, restart: bool, reload: bool) -> Re
             state.set(PENDING_RESTART, &Value::dword(1))?;
             report.pending = true;
         }
+    }
+    if restart && !report.pending && devices::recording_processes().is_empty() {
+        if report.restarted {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        verify::verify(&microphones, mode, &mut report)?;
     }
     Ok(report)
 }
@@ -444,6 +494,7 @@ pub fn off(restart: bool) -> Result<usize> {
     for guid in endpoints_with_traces() {
         count += restore(&guid)? as usize;
     }
+    verify::forget_all()?;
     if restart && count > 0 {
         restart_audio().context("restart the audio services")?;
     }

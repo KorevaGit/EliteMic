@@ -25,7 +25,6 @@ use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::brand;
@@ -91,9 +90,8 @@ fn open_menu() {
         // The menu is another process: let it take the focus it needs to close on a click elsewhere.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    // egui places windows in logical points.
-    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
-    spawn_self(&["--menu", &(at.x as f32 / scale).to_string(), &(at.y as f32 / scale).to_string()]);
+    // Real pixels: the menu places itself on the pointer's monitor, whatever its scale.
+    spawn_self(&["--menu", &at.x.to_string(), &at.y.to_string()]);
 }
 
 /// The window is already open in this session: bring it forward and report true.

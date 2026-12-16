@@ -54,6 +54,29 @@ impl Value {
         Some(String::from_utf16_lossy(wide.split(|c| *c == 0).next().unwrap_or(&[])))
     }
 
+    pub fn as_dword(&self) -> Option<u32> {
+        if self.kind != REG_DWORD.0 {
+            return None;
+        }
+        self.data.first_chunk::<4>().map(|b| u32::from_le_bytes(*b))
+    }
+
+    /// For the diagnostic report: strings as text, numbers as numbers, the rest as hex.
+    pub fn describe(&self) -> String {
+        if self.kind == REG_MULTI_SZ.0 {
+            let wide: Vec<u16> = self.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            let parts: Vec<String> = wide.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
+            return format!("[{}]", parts.join(", "));
+        }
+        if let Some(text) = self.as_string() {
+            return text;
+        }
+        if let Some(number) = self.as_dword() {
+            return format!("dword {number}");
+        }
+        let hex: String = self.data.iter().take(48).map(|b| format!("{b:02x}")).collect();
+        format!("type {} {hex}{}", self.kind, if self.data.len() > 48 { "…" } else { "" })
+    }
 }
 
 /// UTF-16LE with a terminating NUL, as REG_SZ wants it.
@@ -127,6 +150,23 @@ impl Key {
             return Ok(());
         }
         check(code, name)
+    }
+
+    /// Every value of the key, in registry order.
+    pub fn values(&self) -> Vec<(String, Value)> {
+        let mut names = Vec::new();
+        let mut buf = [0u16; 512];
+        for index in 0.. {
+            let mut len = buf.len() as u32;
+            let code = unsafe { RegEnumValueW(self.0, index, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None) };
+            if code != ERROR_SUCCESS && code != ERROR_MORE_DATA {
+                break;
+            }
+            if code == ERROR_SUCCESS {
+                names.push(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+        }
+        names.into_iter().filter_map(|name| self.get(&name).ok().flatten().map(|value| (name, value))).collect()
     }
 
     pub fn subkeys(&self) -> Vec<String> {

@@ -214,3 +214,45 @@ fn record(id: &str, stop: &AtomicBool) -> Result<()> {
     let _ = unsafe { client.Stop() };
     Ok(())
 }
+
+/// What a short test recording showed, see `probe`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Probe {
+    /// Windows created the filter for the stream.
+    Loaded,
+    /// The recording ran, the filter was not asked for.
+    NotLoaded,
+    /// Could not tell (no link file, the microphone could not be recorded...).
+    Unknown(String),
+}
+
+/// Records from the microphone for a moment, the way an ordinary application does, and watches
+/// the filter's activation counter in the link file: the only proof that Windows loads the
+/// filter on this endpoint.
+pub fn probe(id: &str) -> Probe {
+    let Ok(link) = crate::link::Link::open() else { return Probe::Unknown("no link file".into()) };
+    let count = || link.snapshot().activations;
+    let before = count();
+    thread::sleep(Duration::from_millis(400));
+    if count() != before {
+        return Probe::Unknown("another recording started at the same moment".into());
+    }
+    let stop = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        let recording = scope.spawn(|| record(id, &stop));
+        for _ in 0..30 {
+            if recording.is_finished() || count() != before {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        stop.store(true, Ordering::Relaxed);
+        recording.join()
+    });
+    match result {
+        Ok(_) if count() != before => Probe::Loaded,
+        Ok(Ok(())) => Probe::NotLoaded,
+        Ok(Err(error)) => Probe::Unknown(format!("cannot record: {error:#}")),
+        Err(_) => Probe::Unknown("the test recording crashed".into()),
+    }
+}

@@ -86,6 +86,7 @@ pub fn status() -> Status {
         default_source: Some(headset.name.clone()),
         dll: None,
         installs: Vec::new(),
+        not_loaded: Vec::new(),
         microphones: vec![
             headset,
             Microphone { name: "{0.0.1.00000000}.{6f1c0c1e-0000-0000-0000-000000000002}".into(), description: "Микрофон (Realtek High Definition Audio)".into() },

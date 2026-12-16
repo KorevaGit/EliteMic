@@ -50,6 +50,14 @@ mod text {
 
 pub const WIDTH: f32 = 360.0;
 const CAPTION: f32 = 32.0;
+pub const SETTINGS_TITLE: &str = "EliteMic — настройки";
+
+/// Windows shows the settings in a window of their own: under the main card they made the
+/// window taller than a small screen, and its bottom went behind the taskbar. Linux keeps
+/// them in the main window.
+fn settings_in_window() -> bool {
+    cfg!(windows)
+}
 
 /// The window draws its own caption on Linux, like EliteSIP (`Theme/DrawnCaption.cs`);
 /// `ELITEMIC_SYSTEM_FRAME=1` gives the desktop's frame back. Windows keeps the system frame.
@@ -89,6 +97,19 @@ pub struct App {
     replaced_checked: Instant,
     /// The height last asked of the window.
     sized: Option<f32>,
+    /// The same for the settings window, and where it opens (next to the main window).
+    settings_sized: Option<f32>,
+    settings_at: Option<egui::Pos2>,
+    /// Frames left in which the windows are checked against the taskbar and the theme.
+    #[cfg(windows)]
+    settle: u8,
+    /// OpenGL driver, for the diagnostic report.
+    #[cfg(windows)]
+    renderer: String,
+    #[cfg(windows)]
+    logs: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    #[cfg(windows)]
+    logs_status: Option<String>,
 }
 
 /// Windows' "app mode" (Settings → Personalization → Colors), so the window matches.
@@ -142,6 +163,16 @@ pub fn make_theme(ctx: &egui::Context, palette: Palette) -> Theme {
     Theme::new(ctx, palette)
 }
 
+/// The OpenGL driver the window runs on; broken drawing is usually the driver's.
+#[cfg(windows)]
+fn renderer(cc: &eframe::CreationContext<'_>) -> String {
+    use eframe::glow::{self, HasContext};
+    match &cc.gl {
+        Some(gl) => unsafe { format!("{} | {} | {}", gl.get_parameter_string(glow::VENDOR), gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) },
+        None => "no OpenGL context".into(),
+    }
+}
+
 fn db(v: f32) -> String {
     let rounded = v.round() as i32;
     if rounded < 0 {
@@ -193,6 +224,16 @@ impl App {
             #[cfg(windows)]
             replaced_checked: Instant::now(),
             sized: None,
+            settings_sized: None,
+            settings_at: None,
+            #[cfg(windows)]
+            settle: 30,
+            #[cfg(windows)]
+            renderer: renderer(cc),
+            #[cfg(windows)]
+            logs: None,
+            #[cfg(windows)]
+            logs_status: None,
             autostart,
             tuning: options.tuning,
             options,
@@ -346,6 +387,8 @@ impl App {
             Some(Ok(_)) if self.start_error.is_some() => (p.failure, "Ошибка"),
             Some(Ok(s)) if s.state != MicState::On && (text::AUTO_START || self.busy) => (p.status_wait, "Запуск"),
             Some(Ok(s)) if s.state != MicState::On => (p.faint, "Не подключён"),
+            #[cfg(windows)]
+            Some(Ok(s)) if s.master_not_loaded() => (p.failure, "Фильтр не загружен"),
             Some(Ok(_)) if self.settings.bypass => (p.faint, "Выключено"),
             Some(Ok(_)) if !self.live() => (p.status_wait, "Нет сигнала"),
             Some(Ok(_)) if speaker.is_none() => (p.status_wait, "Запоминаю голос"),
@@ -409,6 +452,12 @@ impl App {
                 }
                 if icon_button(ui, t, Glyph::Tune, self.tuning, "Настройки").on_hover_text("Настройки").clicked() {
                     self.tuning = !self.tuning;
+                    self.settings_at = None;
+                    self.settings_sized = None;
+                    #[cfg(windows)]
+                    {
+                        self.settle = 30;
+                    }
                 }
             });
             if !status.is_default() {
@@ -430,7 +479,9 @@ impl App {
 
     fn tuning(&mut self, ui: &mut Ui, t: &Theme) {
         let p = t.p;
-        ui.add_space(8.0);
+        if !settings_in_window() {
+            ui.add_space(8.0);
+        }
         card(ui, t, |ui| {
             let mut params = self.settings.params;
             let mut changed = false;
@@ -500,10 +551,16 @@ impl App {
                     self.settings.theme = option;
                     self.save();
                     self.theme = Some(Rc::new(make_theme(ui.ctx(), palette(&self.options, option))));
+                    #[cfg(windows)]
+                    {
+                        self.settle = 30;
+                    }
                 }
             }
         });
         self.updates(ui, t);
+        #[cfg(windows)]
+        self.logs(ui, t);
         if let Some(mut on) = self.autostart {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -560,6 +617,109 @@ impl App {
         });
         if let Some(line) = self.update_status.as_ref().filter(|_| available) {
             caption(ui, p.faint, line);
+        }
+    }
+
+    /// What the report says about the window itself.
+    #[cfg(windows)]
+    fn window_facts(&self, ctx: &egui::Context) -> String {
+        let view = ctx.input(|i| i.viewport().clone());
+        format!(
+            "renderer: {}
+scale: {} (native {:?}, zoom {})
+monitor: {:?}
+inner: {:?}
+outer: {:?}
+theme: {:?}, dark {}",
+            self.renderer,
+            ctx.pixels_per_point(),
+            view.native_pixels_per_point,
+            ctx.zoom_factor(),
+            view.monitor_size,
+            view.inner_rect,
+            view.outer_rect,
+            self.settings.theme,
+            self.theme.as_ref().is_some_and(|t| t.p.dark),
+        )
+    }
+
+    /// "Собрать журналы": one file on the desktop with everything support needs.
+    #[cfg(windows)]
+    fn logs(&mut self, ui: &mut Ui, t: &Theme) {
+        let p = t.p;
+        if let Some(done) = self.logs.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.logs = None;
+            self.logs_status = Some(match done {
+                Ok(path) => format!("Сохранено: {} — отправьте этот файл в поддержку", path.display()),
+                Err(error) => format!("Не удалось собрать журналы: {error}"),
+            });
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Журналы для поддержки").font(body(12.5)).color(p.ink));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let waiting = self.logs.is_some();
+                let label = if waiting { "Собираю…" } else { "Собрать журналы" };
+                let hint = "Сохранить на рабочий стол файл со сведениями о Windows, микрофонах и работе фильтра";
+                let enabled = self.options.demo.is_none() && !waiting;
+                if ui.add_enabled_ui(enabled, |ui| button(ui, t, label)).inner.on_hover_text(hint).clicked() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (ctx, facts) = (ui.ctx().clone(), self.window_facts(ui.ctx()));
+                    std::thread::spawn(move || {
+                        let saved = elitemic_host::mic::save_report(&facts).map_err(|e| format!("{e:#}"));
+                        if let Ok(path) = &saved {
+                            elitemic_host::mic::reveal(path);
+                        }
+                        let _ = tx.send(saved);
+                        ctx.request_repaint();
+                    });
+                    self.logs = Some(rx);
+                    self.logs_status = None;
+                }
+            });
+        });
+        if let Some(line) = &self.logs_status {
+            caption(ui, p.faint, line);
+        }
+    }
+
+    /// The settings as a window of their own (Windows), sized to their content and never
+    /// taller than the screen.
+    fn settings_window(&mut self, ctx: &egui::Context, t: &Theme) {
+        let p = t.p;
+        let limit = ctx.input(|i| i.viewport().monitor_size).map_or(640.0, |m| (m.y - 120.0).max(280.0));
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(SETTINGS_TITLE)
+            .with_inner_size([WIDTH, self.settings_sized.unwrap_or(480.0).min(limit)])
+            .with_resizable(false)
+            .with_minimize_button(false)
+            .with_maximize_button(false)
+            .with_icon(Arc::new(egui::IconData { rgba: brand::icon_rgba(64), width: 64, height: 64 }));
+        // Opens next to the main window; Windows then keeps it on the screen.
+        if self.settings_at.is_none() {
+            self.settings_at = ctx.input(|i| i.viewport().outer_rect).map(|r| egui::pos2(r.right() + 8.0, r.top()));
+        }
+        if let Some(at) = self.settings_at {
+            builder = builder.with_position(at);
+        }
+        let mut closed = false;
+        let mut wanted = None;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("elitemic-settings"), builder, |ui, _| {
+            egui::CentralPanel::default().frame(Frame::new().fill(p.window).inner_margin(Margin::same(MARGIN as i8))).show(ui, |ui| {
+                let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.tuning(ui, t));
+                wanted = Some((scroll.content_size.y + 2.0 * MARGIN).round());
+            });
+            closed = ui.ctx().input(|i| i.viewport().close_requested());
+        });
+        if let Some(wanted) = wanted.filter(|w| self.settings_sized.is_none_or(|s| (s - w).abs() > 1.0)) {
+            self.settings_sized = Some(wanted);
+            #[cfg(windows)]
+            {
+                self.settle = 30;
+            }
+        }
+        if closed {
+            self.tuning = false;
         }
     }
 
@@ -637,7 +797,15 @@ impl eframe::App for App {
                     } else if !text::AUTO_START && !self.busy && status.as_ref().is_some_and(|s| s.state != MicState::On) {
                         self.problem(ui, &t, text::START_FAILED, "Нужны права администратора", "Подключить", retry);
                     }
-                    if self.tuning && status.is_some() {
+                    #[cfg(windows)]
+                    if status.as_ref().is_some_and(|s| s.master_not_loaded()) {
+                        ui.add_space(8.0);
+                        card(ui, &t, |ui| {
+                            ui.label(RichText::new("Windows не запускает фильтр").font(bold(13.0)).color(p.failure));
+                            crate::widgets::caption(ui, p.faint, "EliteMic подключён к этому микрофону, но Windows его не загружает. Откройте настройки, нажмите «Собрать журналы» и отправьте файл в поддержку.");
+                        });
+                    }
+                    if self.tuning && status.is_some() && !settings_in_window() {
                         self.tuning(ui, &t);
                     }
                 }
@@ -648,6 +816,10 @@ impl eframe::App for App {
             // and asking again every frame made Windows redraw the window over and over (flicker).
             let off = ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| (r.height() - wanted).abs() > 1.0);
             if off && self.sized != Some(wanted) {
+                #[cfg(windows)]
+                {
+                    self.settle = 30;
+                }
                 self.sized = Some(wanted);
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, wanted)));
             }
@@ -656,6 +828,18 @@ impl eframe::App for App {
                 ui.painter().with_clip_rect(ctx.content_rect()).rect_stroke(edge, CornerRadius::ZERO, Stroke::new(1.0, p.line), StrokeKind::Middle);
             }
         });
+        if self.tuning && settings_in_window() {
+            self.settings_window(&ctx, &t);
+        }
+        // The windows just changed size or theme: back above the taskbar, title bar to match.
+        #[cfg(windows)]
+        if self.settle > 0 {
+            self.settle -= 1;
+            for title in [crate::tray::WINDOW_TITLE, SETTINGS_TITLE] {
+                crate::shell_win::keep_on_screen(title);
+                crate::shell_win::dark_title(title, p.dark);
+            }
+        }
         self.screenshot(&ctx);
         ctx.request_repaint_after(Duration::from_millis(40));
     }

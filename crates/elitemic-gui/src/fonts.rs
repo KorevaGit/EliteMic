@@ -26,9 +26,17 @@ const STRONG: &[&str] = &[
     "C:\\Windows\\Fonts\\segoeuib.ttf",
 ];
 
+/// Windows is not always on C:.
+fn located(path: &str) -> String {
+    match (path.strip_prefix(r"C:\Windows"), std::env::var("SystemRoot")) {
+        (Some(rest), Ok(root)) if cfg!(windows) => format!("{root}{rest}"),
+        _ => path.to_string(),
+    }
+}
+
 fn load(paths: &[&str], weight: f32) -> Option<FontData> {
     paths.iter().find_map(|path| {
-        let data = FontData::from_owned(fs::read(path).ok()?);
+        let data = FontData::from_owned(fs::read(located(path)).ok()?);
         let variable = data.variation_axes().iter().any(|axis| axis.tag == "wght");
         Some(if variable { data.tweak(FontTweak { coords: VariationCoords::new([(b"wght", weight)]), ..Default::default() }) } else { data })
     })

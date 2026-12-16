@@ -93,9 +93,31 @@ pub struct Foreign {
 
 pub fn is_microsoft_dll(path: &str) -> bool {
     let path = path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
-    let (dir, file) = path.rsplit_once('\\').unwrap_or(("", &path));
-    let system32 = dir == r"%systemroot%\system32" || dir == r"%windir%\system32" || dir.ends_with(r":\windows\system32");
-    (system32 || dir.is_empty()) && MICROSOFT_DLLS.contains(&file)
+    let file = path.rsplit('\\').next().unwrap_or_default();
+    in_system32(&path) && MICROSOFT_DLLS.contains(&file)
+}
+
+/// A DLL in System32 (or named without a folder, which resolves there). Vendor effects live
+/// there too, so this alone does not make an effect Windows' own.
+pub fn in_system32(path: &str) -> bool {
+    let path = path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let dir = path.rsplit_once('\\').map_or("", |(dir, _)| dir);
+    dir.is_empty() || dir == r"%systemroot%\system32" || dir == r"%windir%\system32" || dir.ends_with(r":\windows\system32")
+}
+
+/// Whether another mode is worth trying on an endpoint whose filter Windows did not load:
+/// only a plain install in the first mode's slot has one (a chained install has no choice).
+pub fn alternative(first: Mode, slot: &str) -> Option<Mode> {
+    match (first, slot) {
+        (Mode::Lfx, LFX) => Some(Mode::Sfx),
+        (Mode::Sfx, SFX) => Some(Mode::Lfx),
+        _ => None,
+    }
+}
+
+/// The filter sits in the slot of the mode tried second.
+pub fn is_fallback(first: Mode, slot: &str) -> bool {
+    matches!((first, slot), (Mode::Lfx, SFX) | (Mode::Sfx, LFX))
 }
 
 /// Foreign effects in the slots `ops` would overwrite or delete. `values` lists the CLSIDs in
@@ -189,6 +211,17 @@ mod tests {
                 assert!(TOUCHED.contains(&n), "{n}");
             }
         }
+    }
+
+    #[test]
+    fn second_mode_only_for_a_plain_install() {
+        assert_eq!(alternative(Mode::Lfx, LFX), Some(Mode::Sfx));
+        assert_eq!(alternative(Mode::Sfx, SFX), Some(Mode::Lfx));
+        assert_eq!(alternative(Mode::Lfx, SFX), None);
+        assert_eq!(alternative(Mode::Lfx, GFX), None);
+        assert_eq!(alternative(Mode::Lfx, EFX_COMPOSITE), None);
+        assert!(is_fallback(Mode::Lfx, SFX) && is_fallback(Mode::Sfx, LFX));
+        assert!(!is_fallback(Mode::Lfx, LFX) && !is_fallback(Mode::Lfx, GFX));
     }
 
     #[test]

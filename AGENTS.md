@@ -180,6 +180,22 @@ and an updater tick against the live channel work. Not yet tested: Dell with Wav
   installer into `%ProgramData%\EliteMicUpdater` (SYSTEM/admins only), skipped while somebody records,
   then `setup.exe /S`. The installer renames running files (`*.old`) instead of closing them and runs
   `elitemic on --all --reload`. Tray: `tray_win.rs` (Shell_NotifyIcon), `HKLM\...\Run` `--tray`.
+- Windows, "is the filter really loaded": the registry only says where it is written. `on --all` (installer, Attach
+  task) records each filtered microphone for a moment (`devices::probe`, activation counter in the link file); one
+  that did not get the filter is moved LFX -> SFX once, Windows audio restarts, it is probed again, and back to LFX
+  if neither loads (`win/verify.rs`). Verdict per endpoint and version in `HKLM\SOFTWARE\EliteMic\Endpoints\{guid}`,
+  so the five-minute task does not restart audio again; `Status::not_loaded` -> window says "Фильтр не загружен".
+  Checked on Windows 10 22H2 (HD Audio): LFX and SFX both load. Windows 11: not yet seen on a real machine.
+- Windows effects that are Microsoft's own are recognized by System32 + CompanyName of the DLL (`is_windows_own`),
+  not only the two classic names; "audio enhancements: off" on a filtered microphone is switched back on by `on --all`.
+- Windows diagnostics: `elitemic diagnose [--print]` and "Собрать журналы" in the settings window write
+  `EliteMic-журнал-<date>.txt` to the desktop (`win/diagnose.rs`): Windows build, every microphone's FxProperties
+  with the effects' DLLs, probe verdicts, tasks, video driver, OpenGL renderer, `apo.log`, `%APPDATA%\EliteMic\gui.log`.
+- Windows window: settings open in their own window (immediate viewport, `App::settings_window`; Linux keeps them
+  inline); `shell_win.rs` keeps windows above the taskbar, themes the title bar, places the tray menu in physical
+  pixels on the pointer's monitor. The menu is opaque on Windows (transparent OpenGL windows are black on some
+  drivers). A window that cannot start shows a message box and writes gui.log.
+- Shell heredocs on this PC collapse doubled backslashes and cut commands near 8 KB: edit Rust with backslashes through the editor.
 - Windows: the APO runs inside audiodg.exe; never allocate or log in `APOProcess` (panics are
   caught and switch the filter to pass-through).
 - Disk: a clean Windows build needs ~1.3 GB in `target/x86_64-pc-windows-gnu`; build with

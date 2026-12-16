@@ -15,6 +15,8 @@ mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(windows)]
+mod shell_win;
+#[cfg(windows)]
 #[path = "tray_win.rs"]
 mod tray;
 mod widgets;
@@ -72,7 +74,50 @@ fn options() -> app::Options {
     options
 }
 
-fn main() -> eframe::Result {
+/// `%APPDATA%\EliteMic\gui.log`: the window has no console, so what went wrong with it is kept
+/// here and ends up in the diagnostic report.
+#[cfg(windows)]
+fn log(message: &str) {
+    use std::io::Write;
+    let path = elitemic_host::mic::gui_log();
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 128 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{secs} {} pid {} {message}", env!("CARGO_PKG_VERSION"), std::process::id());
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        log(&format!("could not start ({}): {error}", args.join(" ")));
+        // The tray has no window to show an error in, and starts at every login.
+        if !args.iter().any(|a| a == elitemic_host::autostart::TRAY_ARG || a == "--menu") {
+            shell_win::fatal(&format!(
+                "Окно EliteMic не открылось: не удалось включить графику (OpenGL).
+
+Фильтр микрофона при этом продолжает работать.
+Обновите драйвер видеокарты. Если не поможет, отправьте в поддержку файл
+{}
+
+{error}",
+                elitemic_host::mic::gui_log().display()
+            ));
+        }
+    }
+    if let Err(error) = result {
+        eprintln!("elitemic-gui {}: {error}", args.join(" "));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> eframe::Result {
     #[cfg(windows)]
     tray::remember_exe();
     if std::env::args().nth(1).as_deref() == Some("--menu") {

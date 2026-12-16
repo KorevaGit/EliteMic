@@ -83,7 +83,8 @@ pub fn status() -> Result<()> {
     };
     println!("filter: {state}{}", status.master.as_deref().map(|m| format!(", on {}", name(m))).unwrap_or_default());
     for install in &status.installs {
-        println!("  endpoint {} slot {}", install.guid, install.slot);
+        let loaded = if status.not_loaded.iter().any(|g| g.eq_ignore_ascii_case(&install.guid)) { " — Windows does NOT load it here (see `elitemic diagnose`)" } else { "" };
+        println!("  endpoint {} slot {}{loaded}", install.guid, install.slot);
     }
     if status.state == MicState::On && !status.is_default() {
         println!("warning: the filtered microphone is not the default one (`elitemic default`)");
@@ -105,6 +106,12 @@ pub fn on(args: &OnArgs, params: Params) -> Result<()> {
         }
         for (name, reason) in &report.skipped {
             println!("skipped {name}: {reason}");
+        }
+        for note in &report.notes {
+            println!("{note}");
+        }
+        for name in &report.failed {
+            println!("Windows does not load the filter on {name} in any slot");
         }
         if report.restarted {
             println!("Windows audio restarted");
@@ -137,6 +144,16 @@ pub fn off(args: &OffArgs) -> Result<()> {
         win::unregister()?;
     }
     println!("filter removed from {count} microphone(s)");
+    Ok(())
+}
+
+pub fn diagnose(print: bool) -> Result<()> {
+    if print {
+        print!("{}", win::report(""));
+        return Ok(());
+    }
+    let path = win::save_report("")?;
+    println!("report saved: {}", path.display());
     Ok(())
 }
 

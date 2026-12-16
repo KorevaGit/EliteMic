@@ -53,6 +53,14 @@ enum Command {
     Reset,
     /// Print live levels until interrupted
     Monitor,
+    /// Collect everything needed to see why a machine does not filter (Windows build, effect
+    /// registration of every microphone, the filter's log) into one text file
+    #[cfg(windows)]
+    Diagnose {
+        /// Print the report instead of saving it to the desktop
+        #[arg(long)]
+        print: bool,
+    },
     /// Run the filter over a 48 kHz WAV file
     Process {
         input: PathBuf,
@@ -169,6 +177,8 @@ fn run(command: Command) -> Result<()> {
             println!("speaker forgotten; the next voice in the headset is learned anew");
         }
         Command::Monitor => monitor()?,
+        #[cfg(windows)]
+        Command::Diagnose { print } => platform::diagnose(print)?,
         Command::Process { input, output, trace, filter } => offline::process(&input, &output, trace.as_deref(), filter.params(Settings::load().params))?,
     }
     Ok(())

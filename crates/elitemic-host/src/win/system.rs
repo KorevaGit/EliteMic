@@ -181,3 +181,49 @@ pub fn shell_runas(exe: &std::path::Path, args: &[String]) -> Result<u32> {
     }
     Ok(code)
 }
+
+/// `%SystemRoot%\System32\x.dll`, as the registry stores effect DLLs, with the variables filled in.
+pub fn expand(path: &str) -> String {
+    let mut out = String::new();
+    let mut rest = path.trim().trim_matches('"');
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        match after.split_once('%') {
+            Some((name, tail)) => {
+                match std::env::var(name) {
+                    Ok(value) => out.push_str(&value),
+                    Err(_) => out.push_str(&format!("%{name}%")),
+                }
+                rest = tail;
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// CompanyName from a file's version resource ("Microsoft Corporation" for Windows' own effects).
+pub fn file_company(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let file = HSTRING::from(expand(path));
+    let size = unsafe { GetFileVersionInfoSizeW(&file, None) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    unsafe { GetFileVersionInfoW(&file, None, size, data.as_mut_ptr() as *mut _) }.ok()?;
+    let query = |name: &str| -> Option<&[u16]> {
+        let (mut value, mut len) = (std::ptr::null_mut(), 0u32);
+        let found = unsafe { VerQueryValueW(data.as_ptr() as *const _, &HSTRING::from(name), &mut value, &mut len) }.as_bool();
+        (found && !value.is_null() && len > 0).then(|| unsafe { std::slice::from_raw_parts(value as *const u16, len as usize) })
+    };
+    // Pairs of (language, code page).
+    let translations = query(r"\VarFileInfo\Translation")?;
+    let (language, code_page) = (*translations.first()?, *translations.get(1)?);
+    let company = query(&format!(r"\StringFileInfo\{language:04x}{code_page:04x}\CompanyName"))?;
+    Some(String::from_utf16_lossy(company).trim_end_matches('\0').trim().to_string())
+}
