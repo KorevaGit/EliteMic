@@ -19,6 +19,8 @@ mod shell_win;
 #[cfg(windows)]
 #[path = "tray_win.rs"]
 mod tray;
+#[cfg(windows)]
+mod tray_menu_win;
 mod widgets;
 
 use std::path::PathBuf;
@@ -90,6 +92,8 @@ fn log(message: &str) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    shell_win::per_monitor_dpi();
     #[cfg(windows)]
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();

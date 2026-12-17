@@ -193,8 +193,12 @@ and an updater tick against the live channel work. Not yet tested: Dell with Wav
   with the effects' DLLs, probe verdicts, tasks, video driver, OpenGL renderer, `apo.log`, `%APPDATA%\EliteMic\gui.log`.
 - Windows window: settings open in their own window (immediate viewport, `App::settings_window`; Linux keeps them
   inline); `shell_win.rs` keeps windows above the taskbar, themes the title bar, places the tray menu in physical
-  pixels on the pointer's monitor. The menu is opaque on Windows (transparent OpenGL windows are black on some
-  drivers). A window that cannot start shows a message box and writes gui.log.
+  pixels on the pointer's monitor. A window that cannot start shows a message box and writes gui.log.
+- Windows tray menu (`tray_menu_win.rs`): drawn in the tray process like EliteSIP's WPF ContextMenu (`Shell/TrayMenu.xaml`,
+  `PanelProfileMenuStyle`): layered popup, GDI+ into a premultiplied bitmap, 12 px radius, gradient, top edge, shadow,
+  38 px rows. No `--menu` process on Windows (it flashed, jumped and lost its shape). The process is per-monitor DPI
+  aware (`shell_win::per_monitor_dpi`, first thing in `main`): without it the tray got the pointer divided by the scale
+  and the menu opened mid-screen at 125 %. Title bars follow EliteSIP's `Theme/SystemCaption.cs` (`system_caption`).
 - Shell heredocs on this PC collapse doubled backslashes and cut commands near 8 KB: edit Rust with backslashes through the editor.
 - Windows: the APO runs inside audiodg.exe; never allocate or log in `APOProcess` (panics are
   caught and switch the filter to pass-through).

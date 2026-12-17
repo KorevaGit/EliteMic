@@ -837,7 +837,7 @@ impl eframe::App for App {
             self.settle -= 1;
             for title in [crate::tray::WINDOW_TITLE, SETTINGS_TITLE] {
                 crate::shell_win::keep_on_screen(title);
-                crate::shell_win::dark_title(title, p.dark);
+                crate::shell_win::system_caption(title, &p);
             }
         }
         self.screenshot(&ctx);

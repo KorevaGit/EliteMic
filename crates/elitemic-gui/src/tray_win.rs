@@ -20,7 +20,7 @@ use elitemic_host::mic;
 use elitemic_host::settings::Settings;
 use windows::core::{w, HSTRING, PCWSTR};
 // A hidden top-level window, not a message-only one: only those get "TaskbarCreated".
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -78,21 +78,6 @@ pub fn quit_everything() {
     close(find(TRAY_CLASS, ""));
 }
 
-/// A second right click on the icon closes the open menu instead of opening another one.
-fn open_menu() {
-    if let Some(menu) = find(PCWSTR::null(), MENU_TITLE) {
-        close(Some(menu));
-        return;
-    }
-    let mut at = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut at);
-        // The menu is another process: let it take the focus it needs to close on a click elsewhere.
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-    }
-    // Real pixels: the menu places itself on the pointer's monitor, whatever its scale.
-    spawn_self(&["--menu", &at.x.to_string(), &at.y.to_string()]);
-}
 
 /// The window is already open in this session: bring it forward and report true.
 pub fn show_existing_window(replacing: bool) -> bool {
@@ -305,7 +290,12 @@ extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM
     match message {
         NOTIFY => match lparam.0 as u32 {
             WM_LBUTTONUP => spawn_self(&[]),
-            WM_RBUTTONUP => open_menu(),
+            // EliteMic's menu drawn in this process, like EliteSIP's ContextMenu (`tray_menu_win`).
+            WM_RBUTTONUP => {
+                if let Some(t) = tray() {
+                    crate::tray_menu_win::toggle(t.bypass());
+                }
+            }
             _ => {}
         },
         WM_TIMER => {

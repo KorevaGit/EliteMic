@@ -32,9 +32,10 @@ pub fn viewport(x: f32, y: f32) -> ViewportBuilder {
         .with_taskbar(false)
         .with_always_on_top()
         .with_inner_size([WIDTH, 170.0]);
-    // Windows: hidden until it has its size, then put at the pointer in real pixels (`place`).
+    // Windows: eframe shows the window after its first frame whatever is asked, so it is made
+    // far off the screen and moved to the pointer, in real pixels, once it has its size (`place`).
     #[cfg(windows)]
-    let builder = builder.with_visible(false);
+    let builder = builder.with_position([-30000.0, -30000.0]);
     #[cfg(not(windows))]
     let builder = builder.with_transparent(true).with_position([x, y]);
     #[cfg(windows)]
@@ -55,6 +56,9 @@ pub struct Menu {
     anchor: Pos2,
     bypass: bool,
     placed: bool,
+    frames: u32,
+    placed_at: u32,
+    shown: bool,
     focused_once: bool,
     opened: Instant,
 }
@@ -82,7 +86,7 @@ impl Menu {
             std::process::exit(0);
         }
         let bypass = Link::open().map_or(settings.bypass, |l| l.bypass());
-        Self { theme, anchor, bypass, placed: false, focused_once: false, opened: Instant::now() }
+        Self { theme, anchor, bypass, placed: false, frames: 0, placed_at: 0, shown: false, focused_once: false, opened: Instant::now() }
     }
 
     fn rows(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -125,8 +129,18 @@ impl Menu {
             return;
         }
         if crate::shell_win::place_menu(MENU_TITLE, (self.anchor.x as i32, self.anchor.y as i32)) {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             self.placed = true;
+            self.placed_at = self.frames;
+        }
+    }
+
+    /// Takes the focus once it stands in its place and has drawn two frames there.
+    #[cfg(windows)]
+    fn reveal(&mut self, ctx: &egui::Context) {
+        if self.placed && !self.shown && self.frames >= self.placed_at + 2 {
+            self.shown = true;
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            crate::shell_win::focus(MENU_TITLE);
         }
     }
 
@@ -155,6 +169,8 @@ impl eframe::App for Menu {
         let backdrop = if cfg!(windows) { p.surface[1] } else { Color32::TRANSPARENT };
         egui::CentralPanel::default().frame(Frame::new().fill(backdrop).inner_margin(Margin::same(OUTSET as i8))).show(ui, |ui| {
             let frame = Frame::new().fill(p.surface[1]).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin::same(6));
+            #[cfg(windows)]
+            let frame = frame.corner_radius(egui::CornerRadius::same(12));
             #[cfg(not(windows))]
             let frame = frame.corner_radius(egui::CornerRadius::same(12)).shadow(egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(0x38) });
             let inner = frame.show(ui, |ui| {
@@ -166,12 +182,16 @@ impl eframe::App for Menu {
         if ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| (r.height() - height).abs() > 1.0) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, height)));
         }
+        self.frames += 1;
         if !self.placed {
             self.place(&ctx, height);
+            #[cfg(not(windows))]
             if self.placed {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         }
+        #[cfg(windows)]
+        self.reveal(&ctx);
         // A click anywhere else takes the focus away: that closes the menu, like a real one.
         let focused = ctx.input(|i| i.viewport().focused);
         if focused == Some(true) {
